@@ -1,11 +1,13 @@
 """Shared dependency container initialized during FastAPI lifespan."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 
 from ai_engine.conversation import ConversationEngine
 from ai_engine.groq_client import GroqClient
 from ai_engine.intent import IntentRecognizer
+from ai_engine.model_config import resolve_chat_model_config
 from ai_engine.planner import ActionPlanner
 from ai_engine.response_generator import ResponseGenerator
 from ai_engine.tool_registry import ToolRegistry, build_default_tool_registry
@@ -142,10 +144,31 @@ async def build_container(
         image_understanding=image_understanding,
         document_service=document_service,
     )
+    persisted_primary = await database.get_user_setting("groq_model", None)
+    persisted_fallback = await database.get_user_setting("groq_fallback_model", None)
+    resolved_models = resolve_chat_model_config(
+        persisted_primary=str(persisted_primary) if persisted_primary else None,
+        persisted_fallback=str(persisted_fallback) if persisted_fallback else None,
+        env_primary=settings.groq_model,
+        env_fallback=settings.groq_fallback_model,
+    )
+    migration_notices = list(
+        dict.fromkeys([*settings.model_migration_notices, *resolved_models.migrations])
+    )
+    if resolved_models.persisted_primary_needs_migration:
+        await database.set_user_setting("groq_model", resolved_models.primary_model)
+    if resolved_models.persisted_fallback_needs_migration:
+        await database.set_user_setting("groq_fallback_model", resolved_models.fallback_model)
+    if migration_notices:
+        container_logger = logging.getLogger("jarvis.container")
+        for notice in migration_notices:
+            container_logger.warning("%s", notice)
+
     groq_client = groq_client_override or GroqClient(
         api_key=settings.groq_api_key,
-        preferred_model=settings.groq_model,
-        fallback_model=settings.groq_fallback_model,
+        preferred_model=resolved_models.primary_model,
+        fallback_model=resolved_models.fallback_model,
+        migration_notices=migration_notices,
     )
     document_analyzer = DocumentAnalyzer(groq_client)
 

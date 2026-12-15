@@ -1,8 +1,13 @@
 """Safe configuration inspection routes (never exposes raw API keys)."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from ai_engine.model_config import (
+    APPROVED_CHAT_MODELS,
+    is_deprecated_chat_model,
+    resolve_chat_model_config,
+)
 from api.deps import ContainerDep
 from voice.vocabulary import DEFAULT_CONTEXT_VOCABULARY
 
@@ -12,6 +17,8 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 class UpdateSettingsRequest(BaseModel):
     auto_startup_greeting: bool | None = None
     custom_vocabulary: list[str] | None = None
+    groq_model: str | None = None
+    groq_fallback_model: str | None = None
 
 
 def _mask_secret(secret: str) -> str:
@@ -38,10 +45,17 @@ async def get_public_settings(container: ContainerDep) -> dict[str, object]:
         "ai_provider": s.ai_provider,
         "groq_configured": container.groq_client.is_configured,
         "groq_key_masked": _mask_secret(s.groq_api_key),
-        "groq_model": s.groq_model,
-        "groq_fallback_model": s.groq_fallback_model,
+        "groq_model": container.groq_client.preferred_model,
+        "groq_fallback_model": container.groq_client.fallback_model,
         "active_model": verification.active_model if verification else None,
         "preferred_model_available": (verification.preferred_available if verification else False),
+        "active_model_available": bool(
+            verification and verification.connected and verification.active_model
+        ),
+        "available_models": list(verification.available_models) if verification else [],
+        "approved_chat_models": list(APPROVED_CHAT_MODELS),
+        "last_model_error": container.groq_client.last_model_error,
+        "model_migration_notices": container.groq_client.migration_notices,
         "vision_model": s.vision_model,
         "wake_word": s.wake_word,
         "conversation_timeout": s.conversation_timeout,
@@ -62,7 +76,7 @@ async def update_public_settings(
     body: UpdateSettingsRequest,
     container: ContainerDep,
 ) -> dict[str, object]:
-    """Persist user-configurable preferences (e.g. Automatic Startup Greeting, vocabulary)."""
+    """Persist user-configurable preferences (greeting, vocabulary, and approved chat models)."""
     if body.auto_startup_greeting is not None:
         await container.database.set_user_setting(
             "auto_startup_greeting", bool(body.auto_startup_greeting)
@@ -72,4 +86,48 @@ async def update_public_settings(
         cleaned = [str(x).strip() for x in body.custom_vocabulary if str(x).strip()]
         await container.database.set_user_setting("custom_vocabulary", cleaned)
         container.voice_manager.set_custom_vocabulary(cleaned)
+
+    model_changed = False
+    if body.groq_model is not None or body.groq_fallback_model is not None:
+        for field_name, candidate in (
+            ("groq_model", body.groq_model),
+            ("groq_fallback_model", body.groq_fallback_model),
+        ):
+            if candidate is not None and is_deprecated_chat_model(candidate):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Deprecated model '{candidate}' for {field_name} is not supported; "
+                        "use 'openai/gpt-oss-120b' or 'openai/gpt-oss-20b'."
+                    ),
+                )
+        resolved = resolve_chat_model_config(
+            explicit_primary=body.groq_model,
+            explicit_fallback=body.groq_fallback_model,
+            persisted_primary=container.groq_client.preferred_model,
+            persisted_fallback=container.groq_client.fallback_model,
+            env_primary=container.settings.groq_model,
+            env_fallback=container.settings.groq_fallback_model,
+        )
+        if body.groq_model is not None:
+            await container.database.set_user_setting("groq_model", resolved.primary_model)
+            model_changed = True
+        if body.groq_fallback_model is not None:
+            await container.database.set_user_setting(
+                "groq_fallback_model", resolved.fallback_model
+            )
+            model_changed = True
+        if model_changed:
+            container.groq_client.configure_models(
+                preferred_model=resolved.primary_model,
+                fallback_model=resolved.fallback_model,
+                migration_notices=list(
+                    dict.fromkeys(
+                        [*container.groq_client.migration_notices, *resolved.migrations]
+                    )
+                ),
+            )
+            if container.groq_client.is_configured and container.settings.env != "test":
+                await container.groq_client.verify_models()
+
     return await get_public_settings(container)

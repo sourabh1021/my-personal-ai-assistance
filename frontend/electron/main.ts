@@ -51,6 +51,27 @@ function resolvePythonExecutable(projectRoot: string): string {
   return "python";
 }
 
+function readEnvFileVar(projectRoot: string, key: string): string | null {
+  try {
+    const envPath = path.join(projectRoot, ".env");
+    if (!fs.existsSync(envPath)) return null;
+    const raw = fs.readFileSync(envPath, "utf-8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const name = trimmed.slice(0, eq).trim();
+      if (name === key) {
+        return trimmed.slice(eq + 1).trim().replace(/^['"]|['"]$/g, "");
+      }
+    }
+  } catch {
+    // Fall back to standard backend env loading.
+  }
+  return null;
+}
+
 function checkHealthOnce(): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get(`${BACKEND_URL}/api/health`, { timeout: 1500 }, (res) => {
@@ -107,6 +128,26 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
     return missing;
   }
 
+  const backendEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    JARVIS_APP_LAUNCH_ID: APP_LAUNCH_ID,
+  };
+  for (const key of [
+    "GROQ_API_KEY",
+    "JARVIS_GROQ_MODEL",
+    "GROQ_PRIMARY_MODEL",
+    "GROQ_MODEL",
+    "JARVIS_GROQ_FALLBACK_MODEL",
+    "GROQ_FALLBACK_MODEL",
+  ]) {
+    const fileVal = readEnvFileVar(projectRoot, key);
+    if (fileVal) {
+      backendEnv[key] = fileVal;
+    } else if (fs.existsSync(path.join(projectRoot, ".env"))) {
+      delete backendEnv[key];
+    }
+  }
+
   backendProcess = spawn(
     pythonExe,
     ["-m", "uvicorn", "main:app", "--host", BACKEND_HOST, "--port", String(BACKEND_PORT)],
@@ -114,10 +155,7 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
       cwd: backendDir,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        JARVIS_APP_LAUNCH_ID: APP_LAUNCH_ID,
-      },
+      env: backendEnv,
     }
   );
   managedBackendPid = backendProcess.pid ?? null;

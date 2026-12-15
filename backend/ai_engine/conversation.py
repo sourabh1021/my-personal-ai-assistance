@@ -6,8 +6,10 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from ai_engine.contextual_results import SessionResultStore
 from ai_engine.groq_client import AIServiceError, GroqClient
 from ai_engine.intent import IntentRecognizer, IntentResult, IntentType
 from ai_engine.planner import ActionPlan, ActionPlanner, PlanValidationError
@@ -100,6 +102,7 @@ class ConversationEngine:
         visual_memory: Any = None,
         image_understanding: Any = None,
         permissions: Any = None,
+        session_results: SessionResultStore | None = None,
         context_limit: int = 12,
     ) -> None:
         self._groq = groq_client
@@ -115,9 +118,15 @@ class ConversationEngine:
         self._visual_memory = visual_memory
         self._image_understanding = image_understanding
         self._permissions = permissions
+        self._session_results = session_results or SessionResultStore()
         self._context_limit = context_limit
         self._turn_lock = asyncio.Lock()
         self._pending_confirmation: dict[str, Any] | None = None
+
+    @property
+    def session_results(self) -> SessionResultStore:
+        """Per-conversation store of selectable search results."""
+        return self._session_results
 
     async def process_user_message(
         self,
@@ -433,181 +442,241 @@ class ConversationEngine:
                     AssistantState.EXECUTING_ACTION, reason=plan.actions[0].tool_name
                 )
                 action = plan.actions[0]
-                executed_tool_name = action.tool_name
-                is_vision_tool = action.tool_name in VISION_OPERATION_LABELS
+                target_tool_name = action.tool_name
                 tool_args = dict(action.arguments)
+                contextual_resolution_msg: str | None = None
 
-                # Reuse an already captured session screenshot for pure follow-up questions
-                if (
-                    action.tool_name == "image_analyze"
-                    and not tool_args.get("screenshot_id")
-                    and self._visual_memory is not None
-                    and not re.search(
-                        r"\b(look at my screen|take a screenshot|capture|new screenshot)\b",
-                        effective_content,
-                        re.IGNORECASE,
+                # Resolve contextual ordinal / positional selection BEFORE fallback or generic tools
+                if target_tool_name in {"context_select", "file_select"}:
+                    sel_res = self._session_results.resolve_selection(
+                        conv_id,
+                        position=tool_args.get("index"),
+                        is_last=bool(tool_args.get("is_last")),
+                        is_previous_result=bool(tool_args.get("is_previous")),
+                        preferred_type=tool_args.get("preferred_type"),
                     )
-                ):
-                    recent_shots = [
-                        it
-                        for it in await self._visual_memory.list_context(
-                            conversation_id=conv_id, limit=5
-                        )
-                        if it.get("source_type") == "screenshot" and it.get("source_ref_id")
-                    ]
-                    if recent_shots:
-                        tool_args["screenshot_id"] = str(recent_shots[0]["source_ref_id"])
-                        visual_source_title = str(recent_shots[0].get("title") or "")
-
-                if is_vision_tool:
-                    await self._bus.publish(
-                        "vision.operation_status",
-                        {
-                            "active": True,
-                            "tool": action.tool_name,
-                            "label": VISION_OPERATION_LABELS[action.tool_name],
-                            "source_title": visual_source_title,
-                            "command": effective_content,
-                        },
-                    )
-                t_vis0 = time.perf_counter()
-                try:
-                    output = await self._tools.execute(
-                        action.tool_name,
-                        tool_args,
-                        conversation_id=conv_id,
-                        user_confirmed=effective_confirmed,
-                    )
-                    if is_vision_tool:
-                        timings["vision_ms"] = round((time.perf_counter() - t_vis0) * 1000.0, 1)
-                    reply_text = self._responder.from_tool_output(action.tool_name, output)
-                    spoken_text = self._responder.to_spoken_summary(
-                        action.tool_name, output, reply_text
-                    )
-                    if isinstance(output.data, dict):
-                        shot_meta = output.data.get("screenshot")
-                        doc_meta = output.data.get("document")
-                        if isinstance(shot_meta, dict):
-                            visual_source_title = str(shot_meta.get("window_title") or "Screenshot")
-                        elif isinstance(doc_meta, dict):
-                            visual_source_title = str(doc_meta.get("filename") or "Document")
-                        elif output.data.get("source_name"):
-                            visual_source_title = str(output.data.get("source_name"))
-                    if not output.implemented:
-                        action_status = "planned_upcoming_phase"
-                    elif output.success:
-                        action_status = "executed"
-                        await self._sync_visual_tool_memory(
-                            action.tool_name,
-                            output,
-                            user_question=effective_content,
-                            conv_id=conv_id,
-                        )
-                    else:
-                        action_status = "execution_failed"
-                except PermissionDeniedError as exc:
-                    fallback_handled = False
-                    if (
-                        action.tool_name
-                        in {"image_analyze", "image_question_answer", "image_describe"}
-                        and self._visual_memory is not None
-                    ):
-                        vis_res = await self._visual_memory.resolve_reference(
-                            effective_content, conversation_id=conv_id
-                        )
-                        if vis_res.status in {"ambiguous", "expired", "deleted"}:
-                            reply_text = vis_res.message
-                            spoken_text = reply_text
-                            action_status = (
-                                "clarification_needed"
-                                if vis_res.status == "ambiguous"
-                                else "visual_unavailable"
+                    if sel_res.status == "resolved" and sel_res.item is not None:
+                        sel_item = sel_res.item
+                        if sel_item.result_type in {"file", "folder", "document"}:
+                            open_target_path = (
+                                str(
+                                    sel_item.metadata.get("parent_dir")
+                                    or Path(sel_item.target).parent
+                                )
+                                if tool_args.get("open_containing")
+                                else sel_item.target
                             )
-                            fallback_handled = True
-                        elif (
-                            vis_res.status == "resolved"
-                            and vis_res.item is not None
-                            and any(
-                                vis_res.item.get(k)
-                                for k in (
-                                    "analysis_summary",
-                                    "ocr_summary",
-                                    "object_summary",
-                                    "scene_category",
-                                )
-                            )
-                            and self._groq.is_configured
-                        ):
-                            try:
-                                ctx_prompt = self._visual_memory.format_for_prompt(vis_res.item)
-                                visual_source_title = str(
-                                    vis_res.item.get("title") or vis_res.item.get("source_type")
-                                )
-                                reply_text, model_used = await self._groq.chat_completion(
-                                    [
-                                        {
-                                            "role": "system",
-                                            "content": (
-                                                f"{SYSTEM_CONVERSATION_PROMPT}\n\n"
-                                                "Answer using ONLY the stored temporary visual "
-                                                "session context below (raw pixels were NOT "
-                                                "re-uploaded because cloud image access was not "
-                                                "confirmed).\n\n"
-                                                f"{ctx_prompt}"
-                                            ),
-                                        },
-                                        {"role": "user", "content": effective_content},
-                                    ],
-                                    temperature=0.25,
-                                    max_tokens=1400,
-                                )
-                                spoken_text = reply_text
-                                action_status = f"visual_memory_chat:{model_used}"
-                                fallback_handled = True
-                            except AIServiceError:
-                                fallback_handled = False
-                    if not fallback_handled:
-                        reply_text = self._responder.from_permission_denial(
-                            action.tool_name, str(exc)
-                        )
-                        if is_vision_tool:
-                            self._pending_confirmation = {
-                                "content": effective_content,
-                                "tool_name": action.tool_name,
-                                "expires_at": time.monotonic() + 25.0,
+                            target_tool_name = "file_open"
+                            tool_args = {"target": open_target_path}
+                        elif sel_item.result_type == "youtube":
+                            target_tool_name = "youtube_select"
+                            tool_args = {
+                                "title": sel_item.display_name,
+                                "url": sel_item.target,
+                                "channel": str(sel_item.metadata.get("channel") or "YouTube"),
+                                "index": sel_item.position,
                             }
-                            spoken_text = self._responder.from_voice_permission_request(
-                                action.tool_name, str(exc)
+                        elif sel_item.result_type == "application":
+                            target_tool_name = "open_app"
+                            tool_args = {"app_name": sel_item.target}
+                        elif sel_item.result_type == "website":
+                            target_tool_name = "open_platform"
+                            tool_args = {"target": sel_item.target}
+                    elif (
+                        sel_res.status in {"expired", "out_of_range", "ambiguous"}
+                        or target_tool_name == "context_select"
+                    ):
+                        contextual_resolution_msg = sel_res.message
+
+                executed_tool_name = target_tool_name
+                is_vision_tool = target_tool_name in VISION_OPERATION_LABELS
+
+                if contextual_resolution_msg is not None:
+                    reply_text = contextual_resolution_msg
+                    spoken_text = contextual_resolution_msg
+                    action_status = "clarification_needed"
+                else:
+                    # Reuse an already captured session screenshot for pure follow-up questions
+                    if (
+                        target_tool_name == "image_analyze"
+                        and not tool_args.get("screenshot_id")
+                        and self._visual_memory is not None
+                        and not re.search(
+                            r"\b(look at my screen|take a screenshot|capture|new screenshot)\b",
+                            effective_content,
+                            re.IGNORECASE,
+                        )
+                    ):
+                        recent_shots = [
+                            it
+                            for it in await self._visual_memory.list_context(
+                                conversation_id=conv_id, limit=5
                             )
-                            await self._bus.publish(
-                                "vision.permission_required",
-                                {
-                                    "tool_name": action.tool_name,
-                                    "command": effective_content,
-                                    "reason": str(exc),
-                                },
-                            )
-                        else:
-                            spoken_text = reply_text
-                        action_status = "permission_denied"
-                        error_code = "permission_denied"
-                except ToolExecutionError as exc:
-                    reply_text = f"Action '{action.tool_name}' failed: {exc}"
-                    spoken_text = reply_text
-                    action_status = "tool_error"
-                    error_code = "tool_error"
-                finally:
+                            if it.get("source_type") == "screenshot" and it.get("source_ref_id")
+                        ]
+                        if recent_shots:
+                            tool_args["screenshot_id"] = str(recent_shots[0]["source_ref_id"])
+                            visual_source_title = str(recent_shots[0].get("title") or "")
+
                     if is_vision_tool:
                         await self._bus.publish(
                             "vision.operation_status",
                             {
-                                "active": False,
-                                "tool": action.tool_name,
-                                "label": "Preparing response...",
+                                "active": True,
+                                "tool": target_tool_name,
+                                "label": VISION_OPERATION_LABELS[target_tool_name],
                                 "source_title": visual_source_title,
                                 "command": effective_content,
                             },
                         )
+                    t_vis0 = time.perf_counter()
+                    try:
+                        output = await self._tools.execute(
+                            target_tool_name,
+                            tool_args,
+                            conversation_id=conv_id,
+                            user_confirmed=effective_confirmed,
+                        )
+                        if is_vision_tool:
+                            timings["vision_ms"] = round((time.perf_counter() - t_vis0) * 1000.0, 1)
+                        reply_text = self._responder.from_tool_output(target_tool_name, output)
+                        spoken_text = self._responder.to_spoken_summary(
+                            target_tool_name, output, reply_text
+                        )
+                        if isinstance(output.data, dict):
+                            shot_meta = output.data.get("screenshot")
+                            doc_meta = output.data.get("document")
+                            if isinstance(shot_meta, dict):
+                                visual_source_title = str(
+                                    shot_meta.get("window_title") or "Screenshot"
+                                )
+                            elif isinstance(doc_meta, dict):
+                                visual_source_title = str(
+                                    doc_meta.get("filename") or "Document"
+                                )
+                            elif output.data.get("source_name"):
+                                visual_source_title = str(output.data.get("source_name"))
+                        if not output.implemented:
+                            action_status = "planned_upcoming_phase"
+                        elif output.success:
+                            action_status = "executed"
+                            self._session_results.record_from_tool_output(
+                                conversation_id=conv_id,
+                                tool_name=target_tool_name,
+                                arguments=tool_args,
+                                output=output,
+                            )
+                            await self._sync_visual_tool_memory(
+                                target_tool_name,
+                                output,
+                                user_question=effective_content,
+                                conv_id=conv_id,
+                            )
+                        else:
+                            action_status = "execution_failed"
+                    except PermissionDeniedError as exc:
+                        fallback_handled = False
+                        if (
+                            target_tool_name
+                            in {"image_analyze", "image_question_answer", "image_describe"}
+                            and self._visual_memory is not None
+                        ):
+                            vis_res = await self._visual_memory.resolve_reference(
+                                effective_content, conversation_id=conv_id
+                            )
+                            if vis_res.status in {"ambiguous", "expired", "deleted"}:
+                                reply_text = vis_res.message
+                                spoken_text = reply_text
+                                action_status = (
+                                    "clarification_needed"
+                                    if vis_res.status == "ambiguous"
+                                    else "visual_unavailable"
+                                )
+                                fallback_handled = True
+                            elif (
+                                vis_res.status == "resolved"
+                                and vis_res.item is not None
+                                and any(
+                                    vis_res.item.get(k)
+                                    for k in (
+                                        "analysis_summary",
+                                        "ocr_summary",
+                                        "object_summary",
+                                        "scene_category",
+                                    )
+                                )
+                                and self._groq.is_configured
+                            ):
+                                try:
+                                    ctx_prompt = self._visual_memory.format_for_prompt(vis_res.item)
+                                    visual_source_title = str(
+                                        vis_res.item.get("title") or vis_res.item.get("source_type")
+                                    )
+                                    reply_text, model_used = await self._groq.chat_completion(
+                                        [
+                                            {
+                                                "role": "system",
+                                                "content": (
+                                                    f"{SYSTEM_CONVERSATION_PROMPT}\n\n"
+                                                    "Answer using ONLY the stored temporary visual "
+                                                    "session context below (raw pixels were NOT "
+                                                    "re-uploaded because cloud image access was "
+                                                    "not confirmed).\n\n"
+                                                    f"{ctx_prompt}"
+                                                ),
+                                            },
+                                            {"role": "user", "content": effective_content},
+                                        ],
+                                        temperature=0.25,
+                                        max_tokens=1400,
+                                    )
+                                    spoken_text = reply_text
+                                    action_status = f"visual_memory_chat:{model_used}"
+                                    fallback_handled = True
+                                except AIServiceError:
+                                    fallback_handled = False
+                        if not fallback_handled:
+                            reply_text = self._responder.from_permission_denial(
+                                target_tool_name, str(exc)
+                            )
+                            if is_vision_tool:
+                                self._pending_confirmation = {
+                                    "content": effective_content,
+                                    "tool_name": target_tool_name,
+                                    "expires_at": time.monotonic() + 25.0,
+                                }
+                                spoken_text = self._responder.from_voice_permission_request(
+                                    target_tool_name, str(exc)
+                                )
+                                await self._bus.publish(
+                                    "vision.permission_required",
+                                    {
+                                        "tool_name": target_tool_name,
+                                        "command": effective_content,
+                                        "reason": str(exc),
+                                    },
+                                )
+                            else:
+                                spoken_text = reply_text
+                            action_status = "permission_denied"
+                            error_code = "permission_denied"
+                    except ToolExecutionError as exc:
+                        reply_text = f"Action '{target_tool_name}' failed: {exc}"
+                        spoken_text = reply_text
+                        action_status = "tool_error"
+                        error_code = "tool_error"
+                    finally:
+                        if is_vision_tool:
+                            await self._bus.publish(
+                                "vision.operation_status",
+                                {
+                                    "active": False,
+                                    "tool": target_tool_name,
+                                    "label": "Preparing response...",
+                                    "source_title": visual_source_title,
+                                    "command": effective_content,
+                                },
+                            )
                 speech_out = spoken_text or reply_text
                 if on_sentence is not None and speech_out:
                     await self._maybe_await(on_sentence(speech_out))
@@ -630,6 +699,12 @@ class ConversationEngine:
                             {"query": artist_q},
                             conversation_id=conv_id,
                             user_confirmed=user_confirmed,
+                        )
+                        self._session_results.record_from_tool_output(
+                            conversation_id=conv_id,
+                            tool_name="youtube_search",
+                            arguments={"query": artist_q},
+                            output=out,
                         )
                         reply_text = self._responder.from_tool_output("youtube_search", out)
                         action_status = "executed" if out.success else "execution_failed"

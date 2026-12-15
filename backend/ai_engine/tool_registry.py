@@ -87,10 +87,30 @@ class MediaControlInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: str = Field(
         pattern=(
-            "^(pause|resume|next|previous|stop|volume_up|volume_down|"
-            "mute|unmute|play_another|replay)$"
+            "^(pause|resume|next|previous|stop|volume_up|volume_down|volume_set|"
+            "mute|unmute|play_another|replay|repeat_on|repeat_off|"
+            "seek_forward|seek_backward)$"
         )
     )
+    volume_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class YouTubeSelectInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=300)
+    url: str = Field(min_length=10, max_length=512)
+    channel: str = Field(default="YouTube", max_length=200)
+    index: int = Field(default=1, ge=1, le=50)
+
+
+class ContextSelectInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    index: int | None = Field(default=None, ge=1, le=50)
+    is_last: bool = False
+    is_previous: bool = False
+    open_containing: bool = False
+    preferred_type: str | None = None
+    action_verb: str = "open"
 
 
 class PlatformSearchInput(BaseModel):
@@ -385,6 +405,17 @@ class ToolRegistry:
 
         try:
             output = await definition.handler(validated)
+        except PermissionDeniedError as exc:
+            if self._audit is not None:
+                await self._audit.record(
+                    conversation_id=conversation_id,
+                    action_name=tool_name,
+                    request_args=validated.model_dump(),
+                    permission_result="blocked",
+                    execution_result="skipped",
+                    detail=str(exc),
+                )
+            raise
         except Exception as exc:  # noqa: BLE001
             if self._audit is not None:
                 await self._audit.record(
@@ -737,7 +768,7 @@ def build_default_tool_registry(
 
     async def _media_control(args: BaseModel) -> ToolOutput:
         data = MediaControlInput.model_validate(args.model_dump())
-        res = media.control(data.action)
+        res = media.control(data.action, volume_percent=data.volume_percent)
         return ToolOutput(
             success=res.success,
             implemented=True,
@@ -747,6 +778,34 @@ def build_default_tool_registry(
                 "playback_state": res.playback_state,
                 "volume_percent": res.volume_percent,
                 "muted": res.muted,
+            },
+        )
+
+    async def _youtube_select(args: BaseModel) -> ToolOutput:
+        from automation.media_control import YouTubeVideo
+
+        data = YouTubeSelectInput.model_validate(args.model_dump())
+        if not data.url.startswith(("https://www.youtube.com/", "https://youtu.be/")):
+            raise PermissionDeniedError("Blocked non-YouTube video URL in selection.")
+        vid = YouTubeVideo(
+            index=data.index,
+            title=data.title,
+            url=data.url,
+            channel=data.channel,
+            duration_seconds=None,
+        )
+        res = media.play_video(vid)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data={
+                "playback_state": res.playback_state,
+                "video": (
+                    {"title": res.video.title, "url": res.video.url, "channel": res.video.channel}
+                    if res.video
+                    else None
+                ),
             },
         )
 
@@ -809,6 +868,24 @@ def build_default_tool_registry(
             implemented=True,
             message=msg,
             data={"path": match.path if match else ""},
+        )
+
+    async def _context_select_fallback(args: BaseModel) -> ToolOutput:
+        data = ContextSelectInput.model_validate(args.model_dump())
+        if data.index is not None:
+            ok, match, msg = files.select_result(
+                data.index, open_containing=data.open_containing
+            )
+            return ToolOutput(
+                success=ok,
+                implemented=True,
+                message=msg,
+                data={"path": match.path if match else ""},
+            )
+        return ToolOutput(
+            success=False,
+            implemented=True,
+            message="There are no recent search results in this conversation to select from.",
         )
 
     async def _file_delete(args: BaseModel) -> ToolOutput:
@@ -878,6 +955,16 @@ def build_default_tool_registry(
     )
     registry.register(
         ToolDefinition(
+            name="youtube_select",
+            description="Play a specific previously searched YouTube video result.",
+            risk_level=RiskLevel.LOW,
+            input_schema=YouTubeSelectInput,
+            handler=_youtube_select,
+            implemented=True,
+        )
+    )
+    registry.register(
+        ToolDefinition(
             name="media_control",
             description="Control media playback, volume step, mute, and unmute.",
             risk_level=RiskLevel.LOW,
@@ -933,6 +1020,16 @@ def build_default_tool_registry(
             risk_level=RiskLevel.LOW,
             input_schema=FileSelectInput,
             handler=_file_select,
+            implemented=True,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="context_select",
+            description="Resolve and execute an ordinal contextual selection from session results.",
+            risk_level=RiskLevel.LOW,
+            input_schema=ContextSelectInput,
+            handler=_context_select_fallback,
             implemented=True,
         )
     )

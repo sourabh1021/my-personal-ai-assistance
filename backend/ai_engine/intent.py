@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ai_engine.contextual_results import parse_ordinal_selection
 from ai_engine.groq_client import AIServiceError, GroqClient
 from ai_engine.prompts import INTENT_CLASSIFICATION_PROMPT
 from automation.app_launcher import ALIAS_TO_SPEC, AppLauncher
@@ -32,6 +33,7 @@ class IntentType(StrEnum):
     FILE_SEARCH = "file_search"
     FILE_OPEN = "file_open"
     FILE_SELECT = "file_select"
+    CONTEXT_SELECT = "context_select"
     SYSTEM_CONTROL = "system_control"
     SYSTEM_INFO = "system_info"
     WEATHER = "weather"
@@ -231,9 +233,50 @@ class IntentRecognizer:
         if re.search(r"\b(what is today'?s date|current date|today'?s date)\b", lower):
             return IntentResult(intent=IntentType.DATE, confidence=0.96, source="rule")
 
-        # 3. Media controls (pause/resume/next/previous/stop/volume/mute/unmute/follow-ups)
+        # 2.5 Contextual ordinal / follow-up selection (BEFORE platform, app, or media rules)
+        if ordinal_ref := parse_ordinal_selection(cmd_clean):
+            is_bare_numeric_file = (
+                not ordinal_ref.is_last
+                and not ordinal_ref.is_previous_result
+                and ordinal_ref.preferred_type is None
+                and ordinal_ref.action_verb in {"open", "select", "choose", "reveal"}
+                and bool(
+                    re.match(
+                        r"^(?:open containing folder for|reveal|open|select|choose)"
+                        r"\s+(?:the\s+)?(?:number|result|#)?\s*\d+$",
+                        cmd_lower,
+                    )
+                )
+            )
+            if is_bare_numeric_file and ordinal_ref.position is not None:
+                return IntentResult(
+                    intent=IntentType.FILE_SELECT,
+                    confidence=0.96,
+                    parameters={
+                        "index": ordinal_ref.position,
+                        "open_containing": ordinal_ref.open_containing,
+                    },
+                    source="rule",
+                    reasoning="Numeric selection of recent search result",
+                )
+            return IntentResult(
+                intent=IntentType.CONTEXT_SELECT,
+                confidence=0.97,
+                parameters={
+                    "index": ordinal_ref.position,
+                    "is_last": ordinal_ref.is_last,
+                    "is_previous": ordinal_ref.is_previous_result,
+                    "open_containing": ordinal_ref.open_containing,
+                    "preferred_type": ordinal_ref.preferred_type,
+                    "action_verb": ordinal_ref.action_verb,
+                },
+                source="rule",
+                reasoning="Contextual ordinal selection from recent session results",
+            )
+
+        # 3. Media controls & YouTube hierarchy (BEFORE website/application lookup)
         if re.match(
-            r"^(?:(?:i have|i've got|i got|i want)\s+(?:a\s+)?song|play\s+a\s+song|"
+            r"^(?:(?:i have|i've got|i got|i want)\s+(?:a\s+)?song|"
             r"i\s+want\s+to\s+play\s+a\s+song|play\s+song)$",
             cmd_lower,
         ):
@@ -250,7 +293,13 @@ class IntentRecognizer:
             )
 
         if re.match(
-            r"^(?:play\s+)?(?:any|some|a\s+random|random)\s+(?:song|music)$",
+            r"^(?:play\s+(?:any|a\s+random|random)\s+(?:song|music)|"
+            r"play\s+(?:music|a\s+song|something)|"
+            r"start\s+(?:playing|the\s+music)|"
+            r"put\s+on\s+(?:some\s+)?music|"
+            r"(?:i\s+want\s+to\s+|let'?s\s+)listen\s+to\s+music|"
+            r"play\s+something|i\s+want\s+some\s+background\s+music|"
+            r"play\s+my\s+favo(?:u)?rite\s+songs|play\s+music\s+on\s+youtube)$",
             cmd_lower,
         ):
             return IntentResult(
@@ -258,12 +307,12 @@ class IntentRecognizer:
                 confidence=0.95,
                 parameters={"query": "popular trending song", "any_song": True},
                 source="rule",
-                reasoning="User explicitly asked to play any/random song",
+                reasoning="General music playback request routed to YouTube",
             )
 
         if re.match(
             r"^(?:(?:play\s+)?another\s+(?:one|song|track)|"
-            r"(?:play\s+)?a\s+different\s+(?:song|track)|play\s+next\s+song)$",
+            r"(?:play\s+)?a\s+different\s+(?:song|track))$",
             cmd_lower,
         ):
             return IntentResult(
@@ -275,8 +324,9 @@ class IntentRecognizer:
             )
 
         if re.match(
-            r"^(?:play\s+(?:the\s+same\s+song|it)\s+again|replay(?:\s+(?:that|the)\s+song)?|"
-            r"same\s+song\s+again)$",
+            r"^(?:play\s+(?:the\s+same\s+song|it|this\s+song)\s+again|"
+            r"replay(?:\s+(?:that|the|this)\s+song)?|same\s+song\s+again|"
+            r"start\s+from\s+(?:the\s+)?beginning|start\s+(?:the\s+)?song\s+again)$",
             cmd_lower,
         ):
             return IntentResult(
@@ -284,7 +334,52 @@ class IntentRecognizer:
                 confidence=0.96,
                 parameters={"action": "replay"},
                 source="rule",
-                reasoning="Contextual request to replay the previous song",
+                reasoning="Contextual request to replay the current/previous song",
+            )
+
+        if re.match(
+            r"^(?:repeat\s+(?:this|the)\s+(?:song|track)|turn\s+repeat\s+on)$",
+            cmd_lower,
+        ):
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.95,
+                parameters={"action": "repeat_on"},
+                source="rule",
+                reasoning="Enable repeat mode for active track",
+            )
+
+        if re.match(r"^(?:turn\s+repeat\s+off|stop\s+repeating)$", cmd_lower):
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.95,
+                parameters={"action": "repeat_off"},
+                source="rule",
+                reasoning="Disable repeat mode",
+            )
+
+        if re.match(
+            r"^(?:skip\s+forward(?:\s+\d+\s+seconds?)?|fast\s+forward(?:\s+a\s+little)?)$",
+            cmd_lower,
+        ):
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.94,
+                parameters={"action": "seek_forward"},
+                source="rule",
+                reasoning="Seek forward media control request",
+            )
+
+        if re.match(
+            r"^(?:go\s+back\s+\d+\s+seconds?|rewind(?:\s+a\s+little|\s+the\s+song)?)$",
+            cmd_lower,
+        ):
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.94,
+                parameters={"action": "seek_backward"},
+                source="rule",
+                reasoning="Seek backward media control request",
             )
 
         if re.match(
@@ -299,24 +394,88 @@ class IntentRecognizer:
                 reasoning="Contextual request to search for the previously played artist",
             )
 
+        if m_vol := re.match(
+            r"^(?:set|change|put)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?$",
+            cmd_lower,
+        ):
+            pct = max(0, min(100, int(m_vol.group(1))))
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.97,
+                parameters={"action": "volume_set", "volume_percent": pct},
+                source="rule",
+                reasoning=f"Explicit volume percentage set to {pct}%",
+            )
+
+        if re.match(
+            r"^(?:set\s+(?:the\s+)?volume\s+(?:to\s+)?(?:max|maximum|full)|max\s+volume)$",
+            cmd_lower,
+        ):
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.96,
+                parameters={"action": "volume_set", "volume_percent": 100},
+                source="rule",
+                reasoning="Set volume to maximum (100%)",
+            )
+
+        if re.match(
+            r"^(?:keep|set)\s+(?:the\s+)?volume\s+(?:to\s+)?low$",
+            cmd_lower,
+        ):
+            return IntentResult(
+                intent=IntentType.MEDIA_CONTROL,
+                confidence=0.95,
+                parameters={"action": "volume_set", "volume_percent": 20},
+                source="rule",
+                reasoning="Set volume low (20%)",
+            )
+
         media_map = {
-            r"^(?:pause|pause it|pause (?:the |my )?(?:music|playback|video|song))$": "pause",
             (
-                r"^(?:resume|resume it|resume (?:the |my )?(?:music|playback|video|song)|"
-                r"unpause|continue playing)$"
+                r"^(?:pause|pause it|pause this|pause playback|"
+                r"pause (?:the |my )?(?:music|playback|video|song)|"
+                r"stop temporarily|hold on|wait a minute|"
+                r"put (?:the )?(?:music|song) on hold|"
+                r"stop (?:the )?(?:music|song) for a (?:moment|second))$"
+            ): "pause",
+            (
+                r"^(?:play|resume|resume it|resume (?:the |my )?(?:music|playback|video|song)|"
+                r"unpause|continue|continue playing|continue (?:the )?(?:song|music)|"
+                r"start again|carry on|play again|play this track|resume playback|"
+                r"start where you stopped|continue from where we left off|"
+                r"play (?:the )?paused song|let'?s continue listening)$"
             ): "resume",
-            r"^(?:next|next song|next video|next track|skip|skip song|skip track)$": "next",
-            r"^(?:previous|previous song|previous video|previous track|go back)$": "previous",
-            r"^(?:stop (?:the |my )?(?:music|playback|playing|video|song)|stop it)$": "stop",
+            (
+                r"^(?:next|next song|next video|next track|next music|play next|"
+                r"play the next song|skip|skip song|skip track|"
+                r"skip (?:this|the) (?:song|track|video)|move to the next song|"
+                r"change (?:the )?(?:song|track)|play something else|"
+                r"i'?m not liking this song|forward to the next track|go to the next video)$"
+            ): "next",
+            (
+                r"^(?:previous|previous song|previous video|previous track|go back|"
+                r"play (?:the )?last song|return to (?:the )?previous track|"
+                r"(?:i want )?(?:the )?previous song|go to (?:the )?earlier song|"
+                r"play (?:the )?song before this)$"
+            ): "previous",
+            (
+                r"^(?:stop|stop it|stop (?:the |my )?(?:music|playback|playing|video|song)|"
+                r"stop youtube(?: music)?|turn off (?:the )?music|end playback|"
+                r"stop this track|enough,? stop|that'?s enough|"
+                r"i don'?t want to listen anymore|shut off (?:the )?music|"
+                r"stop (?:the )?audio|end (?:the )?current song)$"
+            ): "stop",
             (
                 r"^(?:volume up|increase (?:the )?volume(?:\s+(?:a little|a bit|slightly|up))?|"
-                r"turn (?:the )?volume up|turn it up|louder)$"
+                r"turn (?:the )?volume up|turn it up|make it louder|louder)$"
             ): "volume_up",
             (
                 r"^(?:volume down|decrease (?:the )?volume(?:\s+(?:a little|a bit|slightly|down))?|"
                 r"turn (?:the )?volume down|"
                 r"lower (?:the )?volume(?:\s+(?:a little|a bit|slightly))?|"
-                r"turn it down|quieter)$"
+                r"reduce (?:the )?volume(?:\s+(?:a little|a bit|slightly))?|"
+                r"turn it down|make it quieter|quieter)$"
             ): "volume_down",
             r"^(?:mute|mute audio|mute (?:the )?volume|mute sound)$": "mute",
             r"^(?:unmute|unmute audio|unmute (?:the )?volume|unmute sound)$": "unmute",
@@ -359,7 +518,7 @@ class IntentRecognizer:
                 reasoning="YouTube watch/play request",
             )
 
-        if m := re.match(r"^play\s+(.+?)(?:\s+on youtube)?$", cmd_clean, re.IGNORECASE):
+        if m := re.match(r"^play\s+(?:some\s+)?(.+?)(?:\s+on youtube)?$", cmd_clean, re.IGNORECASE):
             raw_q = m.group(1).strip().strip(",")
             cleaned_q = re.sub(r",?\s+song$", "", raw_q, flags=re.IGNORECASE).strip() or raw_q
             return IntentResult(

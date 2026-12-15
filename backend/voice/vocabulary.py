@@ -30,6 +30,22 @@ DEFAULT_CONTEXT_VOCABULARY: tuple[str, ...] = (
     "Electron",
     "MongoDB",
     "PostgreSQL",
+    "playback",
+    "playlist",
+    "pause",
+    "resume",
+    "unpause",
+    "skip",
+    "track",
+    "rewind",
+    "fast-forward",
+    "volume",
+    "mute",
+    "unmute",
+    "Arijit Singh",
+    "previous",
+    "replay",
+    "repeat",
 )
 
 
@@ -66,7 +82,7 @@ class VoiceVocabulary:
         self.custom_terms = cleaned
         return self.all_terms()
 
-    def build_whisper_prompt(self, max_chars: int = 580) -> str:
+    def build_whisper_prompt(self, max_chars: int = 750) -> str:
         """Build a compact Whisper decoding prompt within Whisper's 224-token budget."""
         prefix = "Indian English and conversational Windows commands. Key terms: "
         terms_out: list[str] = []

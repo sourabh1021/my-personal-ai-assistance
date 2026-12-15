@@ -87,11 +87,13 @@ async def verify_ai_connection(container: ContainerDep) -> dict[str, object]:
     return {
         "connected": res.connected,
         "preferred_model": res.preferred_model,
+        "fallback_model": container.groq_client.fallback_model,
         "active_model": res.active_model,
         "preferred_available": res.preferred_available,
         "available_models_count": len(res.available_models),
         "available_models": res.available_models[:25],
         "error_code": res.error_code,
+        "last_model_error": container.groq_client.last_model_error,
         "message": res.message,
     }
 

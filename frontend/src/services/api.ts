@@ -241,6 +241,8 @@ export function fetchVoiceDiagnostics(): Promise<VoiceDiagnostics> {
 export function updatePublicSettings(payload: {
   auto_startup_greeting?: boolean;
   custom_vocabulary?: string[];
+  groq_model?: string;
+  groq_fallback_model?: string;
 }): Promise<PublicSettings> {
   return requestJson<PublicSettings>("/api/settings", {
     method: "PATCH",

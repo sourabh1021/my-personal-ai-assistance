@@ -332,6 +332,11 @@ export interface PublicSettings {
   groq_fallback_model: string;
   active_model: string | null;
   preferred_model_available: boolean;
+  active_model_available?: boolean;
+  available_models?: string[];
+  approved_chat_models?: string[];
+  last_model_error?: string | null;
+  model_migration_notices?: string[];
   vision_model: string;
   wake_word: string;
   conversation_timeout: number;
@@ -347,11 +352,13 @@ export interface PublicSettings {
 export interface VerifyAiResponse {
   connected: boolean;
   preferred_model: string;
+  fallback_model?: string;
   active_model: string | null;
   preferred_available: boolean;
   available_models_count: number;
   available_models: string[];
   error_code: string | null;
+  last_model_error?: string | null;
   message: string;
 }
 

@@ -16,6 +16,11 @@ from groq import (
     RateLimitError,
 )
 
+from ai_engine.model_config import (
+    FALLBACK_CHAT_MODEL,
+    PRIMARY_CHAT_MODEL,
+    is_deprecated_chat_model,
+)
 from core.errors import JarvisError
 
 logger = logging.getLogger("jarvis.ai.groq")
@@ -55,6 +60,37 @@ def _with_no_tools_instruction(messages: list[dict[str, str]]) -> list[dict[str,
     return updated
 
 
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    """Return True when Groq indicates a model ID is not found, deprecated, or unsupported."""
+    if isinstance(exc, AuthenticationError):
+        return False
+    if isinstance(exc, NotFoundError):
+        return True
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, "status_code", None)
+        msg = str(exc).lower()
+        body = getattr(exc, "body", None)
+        body_code = ""
+        if isinstance(body, dict):
+            err_obj = body.get("error")
+            if isinstance(err_obj, dict):
+                body_code = str(err_obj.get("code") or "").lower()
+        if status == 404:
+            return True
+        if any(
+            marker in msg or marker in body_code
+            for marker in (
+                "model_not_found",
+                "model_decommissioned",
+                "does not exist",
+                "decommissioned",
+                "not supported",
+            )
+        ):
+            return True
+    return False
+
+
 class AIServiceError(JarvisError):
     """Structured error raised for Groq API failures."""
 
@@ -89,10 +125,11 @@ class GroqClient:
     def __init__(
         self,
         api_key: str,
-        preferred_model: str = "openai/gpt-oss-120b",
-        fallback_model: str = "openai/gpt-oss-20b",
+        preferred_model: str = PRIMARY_CHAT_MODEL,
+        fallback_model: str = FALLBACK_CHAT_MODEL,
         timeout_seconds: float = 30.0,
         client_factory: Any = None,
+        migration_notices: list[str] | tuple[str, ...] = (),
     ) -> None:
         self._api_key = api_key.strip()
         self._preferred_model = preferred_model
@@ -101,11 +138,39 @@ class GroqClient:
         self._client_factory = client_factory
         self._client: AsyncGroq | None = None
         self._last_verification: ModelVerificationResult | None = None
+        self._unavailable_models: set[str] = set()
+        self._last_model_error: str | None = None
+        self._migration_notices: list[str] = list(migration_notices)
 
     @property
     def is_configured(self) -> bool:
         """Whether a non-empty API key is present."""
         return bool(self._api_key)
+
+    @property
+    def preferred_model(self) -> str:
+        """Configured primary chat model ID."""
+        return self._preferred_model
+
+    @property
+    def fallback_model(self) -> str:
+        """Configured fallback chat model ID."""
+        return self._fallback_model
+
+    @property
+    def unavailable_models(self) -> list[str]:
+        """Sorted list of models observed unavailable or deprecated."""
+        return sorted(self._unavailable_models)
+
+    @property
+    def last_model_error(self) -> str | None:
+        """Most recent model selection/availability error (no credentials)."""
+        return self._last_model_error
+
+    @property
+    def migration_notices(self) -> list[str]:
+        """Notices produced when deprecated model settings were migrated."""
+        return list(self._migration_notices)
 
     @property
     def last_verification(self) -> ModelVerificationResult | None:
@@ -114,10 +179,80 @@ class GroqClient:
 
     @property
     def active_model(self) -> str:
-        """Return verified active model or preferred/fallback candidate."""
-        if self._last_verification and self._last_verification.active_model:
+        """Return verified/usable active model, avoiding known-unavailable models."""
+        if (
+            self._last_verification
+            and self._last_verification.active_model
+            and self._last_verification.active_model not in self._unavailable_models
+        ):
             return self._last_verification.active_model
+        if (
+            self._preferred_model in self._unavailable_models
+            and self._fallback_model
+            and self._fallback_model not in self._unavailable_models
+        ):
+            return self._fallback_model
         return self._preferred_model
+
+    def configure_models(
+        self,
+        *,
+        preferred_model: str,
+        fallback_model: str,
+        migration_notices: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        """Update configured primary/fallback models and reset stale verification state."""
+        self._preferred_model = preferred_model
+        self._fallback_model = fallback_model
+        self._unavailable_models.clear()
+        self._last_model_error = None
+        self._last_verification = None
+        if migration_notices is not None:
+            self._migration_notices = list(migration_notices)
+
+    def _record_model_fallback(
+        self,
+        failed_model: str,
+        active_fallback: str,
+        reason: str,
+        *,
+        permanent: bool,
+    ) -> None:
+        if permanent:
+            self._unavailable_models.add(failed_model)
+        self._last_model_error = reason
+        logger.warning("%s", reason)
+        prev_available = (
+            list(self._last_verification.available_models) if self._last_verification else []
+        )
+        self._last_verification = ModelVerificationResult(
+            connected=True,
+            preferred_model=self._preferred_model,
+            active_model=active_fallback,
+            preferred_available=(active_fallback == self._preferred_model),
+            available_models=prev_available,
+            error_code=None,
+            message=reason,
+        )
+
+    def _record_model_failure(self, model_id: str, exc: Exception) -> None:
+        if _is_model_unavailable_error(exc):
+            self._unavailable_models.add(model_id)
+            self._last_model_error = f"Model '{model_id}' is unavailable or not found: {exc}"
+        elif isinstance(exc, RateLimitError):
+            self._last_model_error = f"Model '{model_id}' is temporarily rate-limited."
+        else:
+            return
+        if self._last_verification and self._last_verification.active_model == model_id:
+            self._last_verification = ModelVerificationResult(
+                connected=False,
+                preferred_model=self._preferred_model,
+                active_model=None,
+                preferred_available=False,
+                available_models=list(self._last_verification.available_models),
+                error_code="rate_limit" if isinstance(exc, RateLimitError) else "model_unavailable",
+                message=self._last_model_error,
+            )
 
     def _get_client(self) -> AsyncGroq:
         if not self._api_key:
@@ -139,8 +274,8 @@ class GroqClient:
                 )
         return self._client
 
-    async def _probe_model(self, client: AsyncGroq, model_id: str) -> bool:
-        """Verify that a specific model ID actually accepts chat completions."""
+    async def _probe_model(self, client: AsyncGroq, model_id: str) -> tuple[bool, bool, str | None]:
+        """Return `(ok, rate_limited, error_reason)` for a model ID probe."""
         try:
             await client.chat.completions.create(
                 model=model_id,
@@ -148,17 +283,25 @@ class GroqClient:
                 max_tokens=1,
                 temperature=0,
             )
-            return True
+            return True, False, None
+        except RateLimitError as exc:
+            reason = f"Model '{model_id}' rate-limited during probe."
+            logger.warning("%s (%s)", reason, exc)
+            return False, True, reason
+        except AuthenticationError:
+            raise
         except (NotFoundError, APIStatusError) as exc:
             status = getattr(exc, "status_code", None)
-            if isinstance(exc, NotFoundError) or status in {400, 403, 404}:
-                logger.warning("Groq model %s unavailable during probe: %s", model_id, exc)
-                return False
+            if _is_model_unavailable_error(exc) or status in {400, 403, 404}:
+                reason = f"Model '{model_id}' unavailable during probe (status {status})."
+                logger.warning("%s", reason)
+                return False, False, reason
             raise
 
     async def verify_models(self) -> ModelVerificationResult:
         """Query live Groq models and verify preferred/fallback accessibility."""
         if not self._api_key:
+            self._last_model_error = "GROQ_API_KEY is missing in .env."
             result = ModelVerificationResult(
                 connected=False,
                 preferred_model=self._preferred_model,
@@ -176,54 +319,81 @@ class GroqClient:
             available_ids = sorted(
                 str(m.id) for m in getattr(models_page, "data", []) if getattr(m, "id", None)
             )
+            self._unavailable_models.clear()
 
             preferred_available = False
             active_model: str | None = None
+            saw_rate_limit = False
+            primary_error: str | None = None
 
-            if self._preferred_model in available_ids and await self._probe_model(
-                client, self._preferred_model
-            ):
-                preferred_available = True
-                active_model = self._preferred_model
+            if self._preferred_model in available_ids:
+                ok, rate_limited, reason = await self._probe_model(client, self._preferred_model)
+                saw_rate_limit = saw_rate_limit or rate_limited
+                if ok:
+                    preferred_available = True
+                    active_model = self._preferred_model
+                else:
+                    primary_error = reason
+                    if not rate_limited:
+                        self._unavailable_models.add(self._preferred_model)
             else:
+                self._unavailable_models.add(self._preferred_model)
+                primary_error = (
+                    f"Configured primary model '{self._preferred_model}' "
+                    "is not listed on this Groq account."
+                )
+
+            if active_model is None:
+                fallback_candidates: list[str] = []
+                if self._fallback_model and not is_deprecated_chat_model(self._fallback_model):
+                    fallback_candidates.append(self._fallback_model)
+                elif FALLBACK_CHAT_MODEL not in fallback_candidates:
+                    fallback_candidates.append(FALLBACK_CHAT_MODEL)
                 candidates = [
                     m
-                    for m in [
-                        self._fallback_model,
-                        "openai/gpt-oss-20b",
-                        "qwen/qwen3.8-27b",
-                        "llama-3.3-70b-versatile",
-                        "llama-3.1-8b-instant",
-                    ]
+                    for m in fallback_candidates
                     if m and m in available_ids and m != self._preferred_model
                 ]
                 for candidate in candidates:
-                    if await self._probe_model(client, candidate):
+                    ok, rate_limited, reason = await self._probe_model(client, candidate)
+                    saw_rate_limit = saw_rate_limit or rate_limited
+                    if ok:
                         active_model = candidate
                         break
+                    if not rate_limited:
+                        self._unavailable_models.add(candidate)
+                    if reason:
+                        primary_error = reason
 
             if active_model is None:
+                self._last_model_error = primary_error or (
+                    "Groq rate limit reached. Please wait briefly and try again."
+                    if saw_rate_limit
+                    else (
+                        f"Configured primary model '{self._preferred_model}' and fallback "
+                        f"'{self._fallback_model}' are not accessible."
+                    )
+                )
                 result = ModelVerificationResult(
                     connected=False,
                     preferred_model=self._preferred_model,
                     active_model=None,
                     preferred_available=False,
                     available_models=available_ids,
-                    error_code="model_unavailable",
-                    message=(
-                        f"Preferred model '{self._preferred_model}' and fallback "
-                        f"'{self._fallback_model}' were not accessible on this Groq account."
-                    ),
+                    error_code="rate_limit" if saw_rate_limit else "model_unavailable",
+                    message=self._last_model_error,
                 )
             else:
-                note = (
-                    f"Verified preferred model '{active_model}'."
-                    if preferred_available
-                    else (
-                        f"Preferred model '{self._preferred_model}' unavailable; "
-                        f"using verified fallback '{active_model}'."
+                if preferred_available:
+                    self._last_model_error = None
+                    note = f"Verified preferred model '{active_model}'."
+                else:
+                    fallback_prefix = (
+                        primary_error
+                        or f"Primary model '{self._preferred_model}' unavailable."
                     )
-                )
+                    note = f"{fallback_prefix} Using verified fallback '{active_model}'."
+                    self._last_model_error = note
                 result = ModelVerificationResult(
                     connected=True,
                     preferred_model=self._preferred_model,
@@ -236,6 +406,8 @@ class GroqClient:
             self._last_verification = result
             return result
         except AIServiceError as exc:
+            if exc.error_code != "auth_error":
+                self._last_model_error = str(exc)
             result = ModelVerificationResult(
                 connected=False,
                 preferred_model=self._preferred_model,
@@ -248,6 +420,8 @@ class GroqClient:
             return result
         except Exception as exc:  # noqa: BLE001
             translated = self._translate_exception(exc)
+            if translated.error_code != "auth_error":
+                self._last_model_error = str(translated)
             result = ModelVerificationResult(
                 connected=False,
                 preferred_model=self._preferred_model,
@@ -258,6 +432,16 @@ class GroqClient:
             )
             self._last_verification = result
             return result
+
+    def _resolve_request_model(self, model: str | None) -> str:
+        chosen = model or self.active_model
+        if (
+            chosen in self._unavailable_models
+            and self._fallback_model
+            and self._fallback_model not in self._unavailable_models
+        ):
+            return self._fallback_model
+        return chosen
 
     async def chat_completion(
         self,
@@ -270,7 +454,7 @@ class GroqClient:
     ) -> tuple[str, str]:
         """Execute a Groq chat completion and return `(reply_text, model_used)`."""
         client = self._get_client()
-        target_model = model or self.active_model
+        target_model = self._resolve_request_model(model)
         kwargs: dict[str, Any] = {
             "model": target_model,
             "messages": messages,
@@ -284,24 +468,33 @@ class GroqClient:
             response = await client.chat.completions.create(**kwargs)
             content = response.choices[0].message.content or ""
             return content.strip(), target_model
-        except NotFoundError:
-            if target_model != self._fallback_model and self._fallback_model:
-                logger.warning(
-                    "Model %s not found; retrying with fallback %s",
-                    target_model,
-                    self._fallback_model,
-                )
-                kwargs["model"] = self._fallback_model
-                try:
-                    response = await client.chat.completions.create(**kwargs)
-                    content = response.choices[0].message.content or ""
-                    return content.strip(), self._fallback_model
-                except Exception as fallback_exc:  # noqa: BLE001
-                    raise self._translate_exception(fallback_exc) from fallback_exc
-            raise self._translate_exception(
-                AIServiceError(f"Model '{target_model}' not found", error_code="model_unavailable")
-            ) from None
+        except AuthenticationError as auth_exc:
+            raise self._translate_exception(auth_exc) from auth_exc
         except Exception as exc:  # noqa: BLE001
+            if _is_model_unavailable_error(exc) or isinstance(exc, RateLimitError):
+                is_permanent = _is_model_unavailable_error(exc)
+                if (
+                    target_model != self._fallback_model
+                    and self._fallback_model
+                    and self._fallback_model not in self._unavailable_models
+                ):
+                    reason = (
+                        f"Model '{target_model}' unavailable ({type(exc).__name__}); "
+                        f"switched to fallback '{self._fallback_model}'."
+                    )
+                    kwargs["model"] = self._fallback_model
+                    try:
+                        response = await client.chat.completions.create(**kwargs)
+                        content = response.choices[0].message.content or ""
+                        self._record_model_fallback(
+                            target_model, self._fallback_model, reason, permanent=is_permanent
+                        )
+                        return content.strip(), self._fallback_model
+                    except Exception as fallback_exc:  # noqa: BLE001
+                        self._record_model_failure(self._fallback_model, fallback_exc)
+                        raise self._translate_exception(fallback_exc) from fallback_exc
+                self._record_model_failure(target_model, exc)
+                raise self._translate_exception(exc) from exc
             if _is_tool_or_format_error(exc):
                 logger.warning(
                     "Groq %s raised tool/format mismatch (%s); recovering via fallback",
@@ -347,7 +540,7 @@ class GroqClient:
     ):
         """Yield `(delta_text, model_used)` chunks from Groq streaming completions."""
         client = self._get_client()
-        target_model = model or self.active_model
+        target_model = self._resolve_request_model(model)
         kwargs: dict[str, Any] = {
             "model": target_model,
             "messages": messages,
@@ -372,23 +565,46 @@ class GroqClient:
             async for pair in _consume(target_model, messages):
                 yielded_any = True
                 yield pair
-        except NotFoundError:
-            if target_model != self._fallback_model and self._fallback_model:
-                logger.warning(
-                    "Streaming model %s not found; retrying with fallback %s",
-                    target_model,
-                    self._fallback_model,
-                )
-                try:
-                    async for pair in _consume(self._fallback_model, messages):
-                        yield pair
-                    return
-                except Exception as fallback_exc:  # noqa: BLE001
-                    raise self._translate_exception(fallback_exc) from fallback_exc
-            raise self._translate_exception(
-                AIServiceError(f"Model '{target_model}' not found", error_code="model_unavailable")
-            ) from None
+        except AuthenticationError as auth_exc:
+            raise self._translate_exception(auth_exc) from auth_exc
         except Exception as exc:  # noqa: BLE001
+            if _is_model_unavailable_error(exc) or isinstance(exc, RateLimitError):
+                is_permanent = _is_model_unavailable_error(exc)
+                if (
+                    not yielded_any
+                    and target_model != self._fallback_model
+                    and self._fallback_model
+                    and self._fallback_model not in self._unavailable_models
+                ):
+                    reason = (
+                        f"Streaming model '{target_model}' unavailable ({type(exc).__name__}); "
+                        f"switched to fallback '{self._fallback_model}'."
+                    )
+                    try:
+                        switched = False
+                        async for pair in _consume(self._fallback_model, messages):
+                            if not switched:
+                                self._record_model_fallback(
+                                    target_model,
+                                    self._fallback_model,
+                                    reason,
+                                    permanent=is_permanent,
+                                )
+                                switched = True
+                            yield pair
+                        if not switched:
+                            self._record_model_fallback(
+                                target_model,
+                                self._fallback_model,
+                                reason,
+                                permanent=is_permanent,
+                            )
+                        return
+                    except Exception as fallback_exc:  # noqa: BLE001
+                        self._record_model_failure(self._fallback_model, fallback_exc)
+                        raise self._translate_exception(fallback_exc) from fallback_exc
+                self._record_model_failure(target_model, exc)
+                raise self._translate_exception(exc) from exc
             if _is_tool_or_format_error(exc):
                 logger.warning(
                     "Streaming %s hit tool-choice mismatch (%s); recovering cleanly",
@@ -430,6 +646,11 @@ class GroqClient:
             return AIServiceError(
                 "Groq authentication failed. Verify GROQ_API_KEY in .env.",
                 error_code="auth_error",
+            )
+        if _is_model_unavailable_error(exc):
+            return AIServiceError(
+                f"Groq model unavailable or not found: {exc}",
+                error_code="model_unavailable",
             )
         if isinstance(exc, RateLimitError):
             return AIServiceError(

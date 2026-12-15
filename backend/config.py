@@ -2,10 +2,16 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ai_engine.model_config import (
+    FALLBACK_CHAT_MODEL,
+    PRIMARY_CHAT_MODEL,
+    resolve_chat_model_config,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,10 +44,15 @@ class Settings(BaseSettings):
 
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
     ai_provider: str = Field(default="groq", alias="JARVIS_AI_PROVIDER")
-    groq_model: str = Field(default="openai/gpt-oss-120b", alias="JARVIS_GROQ_MODEL")
-    groq_fallback_model: str = Field(
-        default="openai/gpt-oss-20b", alias="JARVIS_GROQ_FALLBACK_MODEL"
+    groq_model: str = Field(
+        default=PRIMARY_CHAT_MODEL,
+        validation_alias=AliasChoices("JARVIS_GROQ_MODEL", "GROQ_PRIMARY_MODEL", "GROQ_MODEL"),
     )
+    groq_fallback_model: str = Field(
+        default=FALLBACK_CHAT_MODEL,
+        validation_alias=AliasChoices("JARVIS_GROQ_FALLBACK_MODEL", "GROQ_FALLBACK_MODEL"),
+    )
+    model_migration_notices: list[str] = Field(default_factory=list, exclude=True)
     vision_model: str = Field(
         default="qwen/qwen3.8-27b",
         alias="JARVIS_VISION_MODEL",
@@ -94,6 +105,17 @@ class Settings(BaseSettings):
     vad_short_silence_ms: int = Field(default=480, alias="JARVIS_VAD_SHORT_SILENCE_MS")
     vad_long_silence_ms: int = Field(default=980, alias="JARVIS_VAD_LONG_SILENCE_MS")
     tesseract_cmd: str = Field(default="", alias="TESSERACT_CMD")
+
+    def model_post_init(self, __context: Any) -> None:
+        """Sanitize deprecated chat model defaults from .env or environment variables."""
+        resolved = resolve_chat_model_config(
+            env_primary=self.groq_model,
+            env_fallback=self.groq_fallback_model,
+        )
+        self.groq_model = resolved.primary_model
+        self.groq_fallback_model = resolved.fallback_model
+        if resolved.migrations:
+            self.model_migration_notices = list(resolved.migrations)
 
     @property
     def cors_origins(self) -> list[str]:

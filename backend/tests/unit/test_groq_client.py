@@ -66,11 +66,11 @@ async def test_missing_api_key_reports_not_configured() -> None:
 
 
 async def test_preferred_model_verified_when_accessible() -> None:
-    fake = _FakeAsyncGroq(models=["llama-3.3-70b-versatile", "openai/gpt-oss-120b"])
+    fake = _FakeAsyncGroq(models=["openai/gpt-oss-20b", "openai/gpt-oss-120b"])
     client = GroqClient(
         api_key="gsk_test_key",
         preferred_model="openai/gpt-oss-120b",
-        fallback_model="llama-3.3-70b-versatile",
+        fallback_model="openai/gpt-oss-20b",
         client_factory=lambda **_: fake,
     )
     res = await client.verify_models()
@@ -81,19 +81,19 @@ async def test_preferred_model_verified_when_accessible() -> None:
 
 async def test_fallback_model_used_when_preferred_unavailable() -> None:
     fake = _FakeAsyncGroq(
-        models=["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
+        models=["openai/gpt-oss-20b", "openai/gpt-oss-120b"],
         failing_models={"openai/gpt-oss-120b"},
     )
     client = GroqClient(
         api_key="gsk_test_key",
         preferred_model="openai/gpt-oss-120b",
-        fallback_model="llama-3.3-70b-versatile",
+        fallback_model="openai/gpt-oss-20b",
         client_factory=lambda **_: fake,
     )
     res = await client.verify_models()
     assert res.connected is True
     assert res.preferred_available is False
-    assert res.active_model == "llama-3.3-70b-versatile"
+    assert res.active_model == "openai/gpt-oss-20b"
 
 
 @pytest.mark.parametrize(
@@ -218,3 +218,48 @@ async def test_stream_sentence_splitter_does_not_stall_on_short_lead_in(tmp_path
     )
     assert len(emitted) >= 2
     assert "layered neural networks" in res.assistant_message["content"]
+
+
+async def test_rate_limited_primary_falls_back_to_secondary_model() -> None:
+    class _RateLimitedPrimaryGroq:
+        def __init__(self) -> None:
+            self.models = SimpleNamespace(list=self._list_models)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_completion))
+
+        async def _list_models(self):
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(id="openai/gpt-oss-120b"),
+                    SimpleNamespace(id="openai/gpt-oss-20b"),
+                ]
+            )
+
+        async def _create_completion(self, **kwargs):
+            if kwargs["model"] == "openai/gpt-oss-120b":
+                raise RateLimitError(
+                    "RPD limit reached",
+                    response=_dummy_response(429),
+                    body=None,
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Fallback reply ok"))]
+            )
+
+    fake = _RateLimitedPrimaryGroq()
+    client = GroqClient(
+        api_key="gsk_test_key",
+        preferred_model="openai/gpt-oss-120b",
+        fallback_model="openai/gpt-oss-20b",
+        client_factory=lambda **_: fake,
+    )
+    ver = await client.verify_models()
+    assert ver.connected is True
+    assert ver.preferred_available is False
+    assert ver.active_model == "openai/gpt-oss-20b"
+
+    reply, used = await client.chat_completion(
+        [{"role": "user", "content": "Hello"}],
+        model="openai/gpt-oss-120b",
+    )
+    assert used == "openai/gpt-oss-20b"
+    assert reply == "Fallback reply ok"

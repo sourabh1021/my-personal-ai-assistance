@@ -1,6 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "GROQ_API_KEY="
+set "GROQ_MODEL="
+set "GROQ_PRIMARY_MODEL="
+set "GROQ_FALLBACK_MODEL="
+set "JARVIS_GROQ_MODEL="
+set "JARVIS_GROQ_FALLBACK_MODEL="
 echo Starting JARVIS AI 3.0 Desktop Application...
 cd frontend
 if "%~1"=="--build" goto build_and_run

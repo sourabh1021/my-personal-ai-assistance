@@ -52,7 +52,10 @@ export function SettingsPage({
   onVoiceUpdated,
 }: SettingsPageProps) {
   const [verifyingAi, setVerifyingAi] = useState(false);
+  const [savingModels, setSavingModels] = useState(false);
   const [aiVerifyResult, setAiVerifyResult] = useState<VerifyAiResponse | null>(null);
+  const [selectedPrimaryModel, setSelectedPrimaryModel] = useState<string>("openai/gpt-oss-120b");
+  const [selectedFallbackModel, setSelectedFallbackModel] = useState<string>("openai/gpt-oss-20b");
 
   const [microphones, setMicrophones] = useState<AudioDevice[]>([]);
   const [outputs, setOutputs] = useState<AudioDevice[]>([]);
@@ -131,6 +134,12 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!settings) return;
+    if (settings.groq_model) {
+      setSelectedPrimaryModel(settings.groq_model);
+    }
+    if (settings.groq_fallback_model) {
+      setSelectedFallbackModel(settings.groq_fallback_model);
+    }
     if (settings.auto_startup_greeting !== undefined) {
       setAutoStartupGreeting(settings.auto_startup_greeting);
     }
@@ -138,6 +147,24 @@ export function SettingsPage({
       setCustomVocabInput(settings.custom_vocabulary.join(", "));
     }
   }, [settings]);
+
+  async function handleSaveAiModels() {
+    setSavingModels(true);
+    setError(null);
+    setSaveMessage(null);
+    try {
+      await updatePublicSettings({
+        groq_model: selectedPrimaryModel,
+        groq_fallback_model: selectedFallbackModel,
+      });
+      await onRefresh();
+      setSaveMessage("Chat model configuration verified and saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update chat model configuration");
+    } finally {
+      setSavingModels(false);
+    }
+  }
 
   async function handleVerifyAi() {
     setVerifyingAi(true);
@@ -286,32 +313,99 @@ export function SettingsPage({
         <h2 className="text-sm font-semibold text-slate-100">AI Engine Configuration</h2>
         {settings ? (
           <div className="mt-4 space-y-4">
-            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                <div className="text-slate-400">AI Provider</div>
-                <div className="mt-1 font-medium text-slate-100">{settings.ai_provider}</div>
+                <div className="text-slate-400">Configured Primary Model</div>
+                <select
+                  aria-label="Configured Primary Model"
+                  value={selectedPrimaryModel}
+                  onChange={(e) => setSelectedPrimaryModel(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-700/80 bg-[#060a14] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
+                >
+                  {(settings.approved_chat_models ?? ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]).map(
+                    (modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    )
+                  )}
+                </select>
               </div>
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                <div className="text-slate-400">Preferred / Active Model</div>
-                <div className="mt-1 font-mono text-cyan-300">
-                  {settings.active_model ?? settings.groq_model}
+                <div className="text-slate-400">Configured Fallback Model</div>
+                <select
+                  aria-label="Configured Fallback Model"
+                  value={selectedFallbackModel}
+                  onChange={(e) => setSelectedFallbackModel(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-700/80 bg-[#060a14] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
+                >
+                  {(settings.approved_chat_models ?? ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]).map(
+                    (modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    )
+                  )}
+                </select>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                <div className="text-slate-400">Actual Active Model</div>
+                <div
+                  data-testid="actual-active-model"
+                  className="mt-1.5 font-mono font-medium text-cyan-300"
+                >
+                  {settings.active_model ?? "Unverified"}
                 </div>
-              </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                <div className="text-slate-400">Groq API Key (.env)</div>
-                <div className="mt-1 font-mono text-slate-100">
+                <div className="mt-0.5 text-[11px] text-slate-400">
+                  Provider: {settings.ai_provider} &bull; Key:{" "}
                   {settings.groq_configured
                     ? settings.groq_key_masked || "Configured"
                     : "Missing in .env"}
                 </div>
               </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                <div className="text-slate-400">Fallback Model</div>
-                <div className="mt-1 font-mono text-slate-100">{settings.groq_fallback_model}</div>
+                <div className="text-slate-400">Model Availability</div>
+                <div className="mt-1 font-medium text-slate-100">
+                  {settings.preferred_model_available
+                    ? "Primary Available"
+                    : settings.active_model_available && settings.active_model
+                      ? `Using Fallback (${settings.active_model})`
+                      : aiVerifyResult?.connected
+                        ? `Using ${aiVerifyResult.active_model ?? "Fallback"}`
+                        : settings.last_model_error || aiVerifyResult?.error_code
+                          ? "Unavailable"
+                          : "Pending Verification"}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                <div className="text-slate-400">Last Model-Selection Error</div>
+                <div
+                  data-testid="last-model-error"
+                  className="mt-1 break-words font-mono text-[11px] text-amber-200"
+                >
+                  {settings.last_model_error || aiVerifyResult?.last_model_error || "None"}
+                </div>
               </div>
             </div>
 
+            {settings.model_migration_notices && settings.model_migration_notices.length > 0 && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                {settings.model_migration_notices.join(" ")}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={savingModels || !backendConnected}
+                onClick={() => void handleSaveAiModels()}
+                className="rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-40"
+              >
+                {savingModels ? "Saving Models..." : "Save Model Selection"}
+              </button>
               <button
                 type="button"
                 disabled={verifyingAi || !backendConnected}

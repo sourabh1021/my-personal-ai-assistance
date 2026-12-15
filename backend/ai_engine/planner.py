@@ -52,6 +52,7 @@ INTENT_TO_TOOL: dict[IntentType, str] = {
     IntentType.FILE_SEARCH: "file_search",
     IntentType.FILE_OPEN: "file_open",
     IntentType.FILE_SELECT: "file_select",
+    IntentType.CONTEXT_SELECT: "context_select",
     IntentType.SYSTEM_INFO: "system_info",
     IntentType.SYSTEM_CONTROL: "system_control",
     IntentType.SCREENSHOT: "screenshot_capture",

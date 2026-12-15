@@ -1467,4 +1467,98 @@ describe("ConversationsPage and MemoryPage", () => {
       custom_vocabulary: ["RNSIT", "Karnataka", "FastAPI"],
     });
   });
+
+  it("displays actual active model, fallback status, last error, and persists model selection in SettingsPage", async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/api/voice/devices")) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ microphones: [], outputs: [], voices: [] }),
+          });
+        }
+        if (url.includes("/api/voice/diagnostics")) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        if (url.includes("/api/settings") && init?.method === "PATCH") {
+          patchBodies.push(JSON.parse(String(init.body ?? "{}")));
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(
+      <SettingsPage
+        backendConnected={true}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onVoiceUpdated={vi.fn()}
+        settings={{
+          app_name: "JARVIS AI 3.0",
+          env: "test",
+          ai_provider: "groq",
+          groq_configured: true,
+          groq_key_masked: "gsk_***",
+          groq_model: "openai/gpt-oss-120b",
+          groq_fallback_model: "openai/gpt-oss-20b",
+          active_model: "openai/gpt-oss-20b",
+          preferred_model_available: false,
+          active_model_available: true,
+          approved_chat_models: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
+          last_model_error: "Primary model rate-limited; using fallback openai/gpt-oss-20b.",
+          model_migration_notices: ["Migrated deprecated model to openai/gpt-oss-120b."],
+          vision_model: "meta-llama/llama-4-scout-17b-16e-instruct",
+          wake_word: "jarvis",
+          conversation_timeout: 8,
+          tts_rate: 145,
+          tts_volume: 1.0,
+        }}
+        voiceStatus={{
+          active: false,
+          voice_mode: "off",
+          microphone_ready: true,
+          microphone_error: null,
+          device_index: null,
+          wake_word: "jarvis",
+          wake_word_ready: true,
+          wake_word_error: null,
+          tts_ready: true,
+          tts_error: null,
+          is_speaking: false,
+          sensitivity: 0.5,
+          conversation_timeout: 8,
+          ambient_rms: 45,
+          speech_threshold: 250,
+          last_transcript: "",
+          last_error: null,
+          tts_rate: 145,
+          tts_volume: 1.0,
+          tts_voice: "JARVIS_SHAAN",
+          tts_provider_preferred: "f5_tts",
+          tts_provider_status: "connected",
+        }}
+      />
+    );
+
+    expect(screen.getByTestId("actual-active-model")).toHaveTextContent("openai/gpt-oss-20b");
+    expect(screen.getByText(/Using Fallback \(openai\/gpt-oss-20b\)/i)).toBeInTheDocument();
+    expect(screen.getByTestId("last-model-error")).toHaveTextContent(
+      /Primary model rate-limited/i
+    );
+    expect(screen.getByText(/Migrated deprecated model/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Configured Primary Model"), {
+      target: { value: "openai/gpt-oss-20b" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save Model Selection/i }));
+
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toEqual({
+      groq_model: "openai/gpt-oss-20b",
+      groq_fallback_model: "openai/gpt-oss-20b",
+    });
+  });
 });
