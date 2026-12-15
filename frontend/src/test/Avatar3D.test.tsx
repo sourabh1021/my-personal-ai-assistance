@@ -185,12 +185,13 @@ describe("VisemeTimelineController & Multi-Mesh Phonemes", () => {
 });
 
 describe("AvatarAnimations", () => {
-  it("selects valid GLB clips for all 8 backend states", () => {
+  it("selects valid GLB clips for all 9 backend states", () => {
     const glbClips = ["Idle", "Standing", "Yes", "No", "Sitting", "Walking"];
     const states: AssistantState[] = [
       "idle",
       "listening",
       "processing",
+      "thinking",
       "speaking",
       "interrupted",
       "executing_action",

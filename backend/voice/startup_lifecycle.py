@@ -5,9 +5,60 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime
 from typing import Any
 
 logger = logging.getLogger("jarvis.voice.startup")
+
+
+def time_of_day_greeting(local_hour: int | None = None) -> str:
+    """Return time-appropriate salutation based on local hour."""
+    hour = datetime.now().hour if local_hour is None else local_hour
+    if 4 <= hour < 12:
+        return "Good morning!"
+    if 12 <= hour < 17:
+        return "Good afternoon!"
+    return "Good evening!"
+
+
+def build_startup_greeting_text(
+    *,
+    groq_configured: bool = True,
+    ai_connected: bool = True,
+    audio_output_ready: bool = True,
+    tts_provider: str = "f5_tts",
+    mic_available: bool = True,
+    local_hour: int | None = None,
+) -> str:
+    """Build time-appropriate startup intro that honestly reports degraded services."""
+    salutation = time_of_day_greeting(local_hour)
+    warnings: list[str] = []
+    if not groq_configured:
+        warnings.append("AI credentials are not configured yet")
+    elif not ai_connected:
+        warnings.append("AI cloud service is currently offline")
+    if not mic_available:
+        warnings.append("no active microphone input was detected")
+    if not audio_output_ready:
+        warnings.append("audio output device is unavailable")
+    elif tts_provider == "sapi5":
+        warnings.append("running on Windows SAPI5 voice fallback")
+
+    if not warnings:
+        status_sentence = "All systems are initializing."
+    else:
+        status_sentence = (
+            "Core systems are initializing, though please note: "
+            + "; ".join(warnings)
+            + "."
+        )
+
+    return (
+        f"{salutation} I am JARVIS, your personal AI desktop assistant. "
+        f"{status_sentence} "
+        "I'm ready to help you with information, applications, files, web searches, "
+        "system controls and visual intelligence. How may I assist you today?"
+    )
 
 MILESTONE_ORDER = (
     "app_launch",

@@ -72,11 +72,11 @@ export class FacialExpressionController {
     // 2. Subtle natural eye saccades (disabled only when idle motion disabled or offline)
     if (state !== "offline" && idleOn && elapsedTime >= this.nextGazeShiftAt) {
       this.gazeX =
-        state === "processing"
+        state === "processing" || state === "thinking"
           ? Math.sin(elapsedTime * 2.3) * 0.2
           : Math.sin(elapsedTime * 4.7) * 0.08;
       this.gazeY =
-        state === "processing"
+        state === "processing" || state === "thinking"
           ? 0.1
           : Math.cos(elapsedTime * 3.1) * 0.05;
       this.nextGazeShiftAt =
@@ -97,7 +97,7 @@ export class FacialExpressionController {
           ? "happy"
           : state === "error"
             ? "serious"
-            : state === "processing"
+            : state === "processing" || state === "thinking"
               ? "thinking"
               : state === "listening"
                 ? "attentive"

@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain } from "electron";
 import { ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -14,6 +15,7 @@ const BACKEND_HOST = "127.0.0.1";
 const BACKEND_PORT = 8000;
 const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "";
+const APP_LAUNCH_ID = randomUUID();
 
 let mainWindow: BrowserWindow | null = null;
 let backendProcess: ChildProcess | null = null;
@@ -112,6 +114,10 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
       cwd: backendDir,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        JARVIS_APP_LAUNCH_ID: APP_LAUNCH_ID,
+      },
     }
   );
   managedBackendPid = backendProcess.pid ?? null;
@@ -238,6 +244,10 @@ ipcMain.handle("window:close", () => {
 
 ipcMain.handle("window:isMaximized", () => {
   return mainWindow?.isMaximized() ?? false;
+});
+
+ipcMain.on("app:launch-id", (event) => {
+  event.returnValue = APP_LAUNCH_ID;
 });
 
 ipcMain.handle("backend:status", () => {

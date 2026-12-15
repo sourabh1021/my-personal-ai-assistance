@@ -34,15 +34,19 @@ AUDIO_OUTPUT_LATENCY_MS = 65  # Nominal Windows WASAPI/DirectSound output buffer
 
 
 def clean_text_for_speech(text: str) -> str:
-    """Remove markdown formatting and URLs for natural spoken output."""
+    """Remove markdown/URLs/noise while preserving complete explanations for natural UTF-8 TTS."""
     cleaned = text
     cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = re.sub(r"```[\s\S]*?```", " code snippet omitted ", cleaned)
+    cleaned = re.sub(r"```[\s\S]*?```", " code example shown on screen ", cleaned)
+    # Keep numbered lists ("1. Step" -> "1: Step") intact instead of splitting at "1."
+    cleaned = re.sub(r"(^|\s)(\d+)\.\s+", r"\1\2: ", cleaned)
+    cleaned = re.sub(r"^\s*[-+•*]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"[`*_~#>|]", "", cleaned)
-    cleaned = re.sub(r"^\s*[-+•]\s+", "", cleaned, flags=re.MULTILINE)
+    # Strip emojis & UTF-16 surrogates BEFORE UTF-8 roundtrip so F5-TTS never raises UnicodeError
+    cleaned = re.sub(r"[\U00010000-\U0010FFFF\uD800-\uDFFF]", "", cleaned)
     cleaned = cleaned.encode("utf-8", errors="ignore").decode("utf-8")
-    cleaned = re.sub(r"[^\u0000-\uFFFF]", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
@@ -175,9 +179,9 @@ class SpeechStreamHandle:
             if self._job.sentence_queue is not None:
                 self._job.sentence_queue.put(None)
 
-    def wait(self, timeout: float = 90.0) -> bool:
-        self._job.done_event.wait(timeout=timeout)
-        return not self._job.interrupted and self._job.error is None
+    def wait(self, timeout: float = 300.0) -> bool:
+        finished = self._job.done_event.wait(timeout=timeout)
+        return finished and not self._job.interrupted and self._job.error is None
 
 
 class TextToSpeechEngine:
@@ -451,8 +455,8 @@ class TextToSpeechEngine:
             )
             self._queue.put(job)
         if wait:
-            job.done_event.wait(timeout=90.0)
-            return not job.interrupted and job.error is None
+            finished = job.done_event.wait(timeout=300.0)
+            return finished and not job.interrupted and job.error is None
         return True
 
     def begin_speech_stream(

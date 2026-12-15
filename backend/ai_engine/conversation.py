@@ -280,17 +280,19 @@ class ConversationEngine:
             sent_buf += delta
 
             # Split at real sentence boundaries, or early clause boundary for Chunk 0
+            search_pos = 0
             while True:
-                m = SENTENCE_BOUNDARY_RE.search(sent_buf)
+                m = SENTENCE_BOUNDARY_RE.search(sent_buf, pos=search_pos)
                 if not m and not first_sentence_seen and len(sent_buf) >= 24:
                     clause_m = re.search(r"[,;:]\s+", sent_buf[14:])
                     if clause_m:
                         # Offset match back into full sent_buf
                         split_at = 14 + clause_m.start() + 1
                         candidate = sent_buf[:split_at].strip()
-                        remainder = sent_buf[14 + clause_m.end() :]
+                        remainder = sent_buf[split_at:]
                         if candidate:
                             sent_buf = remainder
+                            search_pos = 0
                             first_sentence_seen = True
                             timings["first_sentence_ms"] = round(
                                 (time.perf_counter() - t_ai_start) * 1000.0, 1
@@ -301,10 +303,14 @@ class ConversationEngine:
                     break
                 candidate = sent_buf[: m.start()].strip()
                 remainder = sent_buf[m.end() :]
-                if len(candidate) < 16 and remainder:
-                    # Wait for the next clause so tiny fragments stay coherent
-                    break
+                if len(candidate) < 16:
+                    if not remainder:
+                        break
+                    # Advance past short lead-in ("Sure!", heading) so it joins the next sentence
+                    search_pos = m.end()
+                    continue
                 sent_buf = remainder
+                search_pos = 0
                 if candidate:
                     if not first_sentence_seen:
                         first_sentence_seen = True
@@ -348,7 +354,7 @@ class ConversationEngine:
             input_mode=input_mode,
         )
         await self._bus.publish("chat.message", {"message": user_msg})
-        await self._state.transition(AssistantState.PROCESSING, reason="turn.processing")
+        await self._state.begin_processing(reason="turn.processing")
 
         model_used: str | None = None
         error_code: str | None = None
@@ -553,7 +559,7 @@ class ConversationEngine:
                                         {"role": "user", "content": effective_content},
                                     ],
                                     temperature=0.25,
-                                    max_tokens=600,
+                                    max_tokens=1400,
                                 )
                                 spoken_text = reply_text
                                 action_status = f"visual_memory_chat:{model_used}"
@@ -731,6 +737,9 @@ class ConversationEngine:
                                     f"{self._visual_memory.format_for_prompt(item)}\n\n"
                                     f"Follow-up question about this image: {content}"
                                 )
+                                await self._state.transition(
+                                    AssistantState.THINKING, reason="visual_qa.thinking"
+                                )
                                 vlm_out = await self._image_understanding.analyze_bytes(
                                     raw_bytes,
                                     mode="qa",
@@ -770,6 +779,9 @@ class ConversationEngine:
                                 llm_messages.append({"role": role, "content": msg["content"]})
 
                         t_ai_start = time.perf_counter()
+                        await self._state.transition(
+                            AssistantState.THINKING, reason="ai.thinking"
+                        )
                         try:
                             if on_sentence is not None:
                                 reply_text, model_used = await self._stream_groq_with_sentences(
@@ -825,8 +837,10 @@ class ConversationEngine:
             )
             if input_mode != "voice":
                 # Preserve SPEAKING if a streaming voice session is already active
-                if self._state.state != AssistantState.SPEAKING:
-                    await self._state.transition(AssistantState.IDLE, reason="turn.complete")
+                if self._state.state not in {AssistantState.SPEAKING, AssistantState.IDLE}:
+                    await self._state.transition(
+                        AssistantState.IDLE, reason="turn.complete", force=True
+                    )
 
             return TurnResult(
                 conversation_id=conv_id,
@@ -868,3 +882,14 @@ class ConversationEngine:
                 error_code="invalid_action_arguments",
                 timings=timings,
             )
+        except Exception as exc:
+            logger.exception("Unexpected error during conversation turn: %s", exc)
+            if self._state.state in {
+                AssistantState.PROCESSING,
+                AssistantState.THINKING,
+                AssistantState.EXECUTING_ACTION,
+            }:
+                await self._state.transition(
+                    AssistantState.ERROR, reason="turn.unexpected_error", force=True
+                )
+            raise

@@ -45,6 +45,15 @@ const STATE_CONFIG: Record<
     duration: 1.0,
     rotate: 720,
   },
+  thinking: {
+    label: "Thinking",
+    ringColor: "border-blue-400/75",
+    coreColor: "bg-blue-400/25 border-blue-300/90",
+    glow: "shadow-[0_0_65px_rgba(96,165,250,0.4)]",
+    scale: [0.98, 1.05, 0.98],
+    duration: 1.3,
+    rotate: 360,
+  },
   speaking: {
     label: "Speaking",
     ringColor: "border-cyan-300/85",

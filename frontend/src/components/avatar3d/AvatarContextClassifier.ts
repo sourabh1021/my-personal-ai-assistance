@@ -61,6 +61,7 @@ export function pickExpressionForStateAndCue(
     case "listening":
       return "attentive";
     case "processing":
+    case "thinking":
       return "thinking";
     case "executing_action":
       return "friendly";

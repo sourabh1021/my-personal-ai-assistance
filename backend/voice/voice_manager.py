@@ -16,6 +16,7 @@ import sounddevice as sd
 
 from core.events import EventBus
 from core.state_machine import AssistantState, AssistantStateMachine
+from voice.evaluation import compute_wer_cer
 from voice.interruption import InterruptionCoordinator
 from voice.speech_to_text import (
     AudioDeviceInfo,
@@ -27,9 +28,12 @@ from voice.speech_to_text import (
     list_output_devices,
     sinc_resample_mono,
 )
-from voice.startup_lifecycle import StartupLifecycleTracker
+from voice.startup_lifecycle import StartupLifecycleTracker, build_startup_greeting_text
 from voice.text_to_speech import SpeechStreamHandle, TextToSpeechEngine
+from voice.transcript_gate import UNCERTAIN_REPEAT_PROMPT
+from voice.vad import SileroVadDetector, SpeechEndpointDetector, VadConfig
 from voice.visemes import VisemeFrame
+from voice.vocabulary import VoiceVocabulary
 from voice.wake_word import VoskWakeWordDetector
 
 logger = logging.getLogger("jarvis.voice.manager")
@@ -64,6 +68,19 @@ class VoiceManager:
         tts_output_device_index: int | None = None,
         enable_f5_tts: bool = False,
         groq_api_key: str = "",
+        stt_primary_model: str = "whisper-large-v3",
+        stt_secondary_model: str = "whisper-large-v3-turbo",
+        stt_language: str = "en-US",
+        vad_model_path: Path | None = None,
+        vad_threshold: float = 0.45,
+        vad_pre_roll_ms: int = 560,
+        vad_post_roll_ms: int = 224,
+        vad_min_speech_ms: int = 160,
+        vad_short_silence_ms: int = 480,
+        vad_long_silence_ms: int = 980,
+        auto_startup_greeting: bool = True,
+        auto_listen_after_greeting: bool = True,
+        custom_vocabulary: list[str] | None = None,
         tts_engine: TextToSpeechEngine | None = None,
         stt_engine: SpeechToTextEngine | None = None,
         wake_detector: VoskWakeWordDetector | None = None,
@@ -89,17 +106,34 @@ class VoiceManager:
         self._active_mic_name: str = "Default Microphone"
         self._active_mic_index: int | None = device_index
         self._channel_energy_ema: np.ndarray | None = None
+        self._dominant_ch_idx: int = 0
         self._resample_buffer: np.ndarray = np.zeros(0, dtype=np.float32)
         self._native_tail: np.ndarray = np.zeros(0, dtype=np.float32)
         self._stream_phase: float = 0.0
-        self._native_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=420)
+        self._native_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=600)
         self._last_utterance_window: tuple[float, float, float] | None = None
         self._live_input_rms: float = 0.0
         self._vad_listening: bool = False
         self._is_recording_utterance: bool = False
         self._last_stt_provider: str = ""
-        self._last_stt_model: str = "whisper-large-v3-turbo" if groq_api_key.strip() else ""
+        self._last_stt_model: str = stt_primary_model if groq_api_key.strip() else ""
         self._last_stt_duration_ms: float | None = None
+        self._last_stt_escalated: bool = False
+        self._last_stt_logprob: float | None = None
+        self._last_stt_no_speech_prob: float | None = None
+        self._last_calibration: dict[str, Any] | None = None
+        self._consecutive_empty_reads: int = 0
+        self._vad_config = VadConfig(
+            sample_rate=self.SAMPLE_RATE,
+            frame_samples=self.BLOCK_SIZE,
+            speech_prob_threshold=vad_threshold,
+            pre_roll_ms=vad_pre_roll_ms,
+            post_roll_ms=vad_post_roll_ms,
+            min_speech_ms=vad_min_speech_ms,
+            short_silence_ms=vad_short_silence_ms,
+            long_silence_ms=vad_long_silence_ms,
+        )
+        self._vad = SileroVadDetector(model_path=vad_model_path, sample_rate=self.SAMPLE_RATE)
         self._last_audio_metrics: dict[str, Any] = {
             "raw_rms": 0.0,
             "raw_peak": 0,
@@ -123,7 +157,11 @@ class VoiceManager:
         )
         self._stt = stt_engine or SpeechToTextEngine(
             vosk_model=self._wake_detector.model,
+            language=stt_language,
             groq_api_key=groq_api_key,
+            primary_model=stt_primary_model,
+            secondary_model=stt_secondary_model,
+            vocabulary=VoiceVocabulary(custom_terms=list(custom_vocabulary or [])),
         )
         if tts_engine is not None:
             self._tts = tts_engine
@@ -167,6 +205,10 @@ class VoiceManager:
         self._was_interrupted = False
         self._startup_greeting_lock = threading.Lock()
         self._startup_greeting_triggered = False
+        self._auto_startup_greeting = auto_startup_greeting
+        self._auto_listen_after_greeting = auto_listen_after_greeting
+        self._auto_listen_pending = False
+        self._greeted_sessions: set[str] = set()
 
         if tts_engine is None:
             if hasattr(self._tts, "probe_audio_output"):
@@ -198,6 +240,7 @@ class VoiceManager:
             "voice_mode": self._voice_mode,
             "microphone_ready": self._mic_ready,
             "microphone_error": self._mic_error,
+            "microphone_name": self._active_mic_name,
             "device_index": self._device_index,
             "wake_word": self._wake_detector.wake_word,
             "wake_word_ready": self._wake_detector.is_ready,
@@ -229,6 +272,7 @@ class VoiceManager:
             ),
             "audio_output_ready": getattr(self._tts, "audio_output_ready", self._tts.is_available),
             "startup_phase": snap_startup.get("phase", "initializing"),
+            "auto_startup_greeting": self._auto_startup_greeting,
         }
 
     def list_outputs(self) -> list[dict[str, Any]]:
@@ -298,11 +342,39 @@ class VoiceManager:
             "last_transcript": self._last_transcript,
             "stt_provider": stt_provider,
             "stt_model": self._last_stt_model or (
-                "whisper-large-v3-turbo"
+                getattr(self._stt, "primary_model", "whisper-large-v3")
                 if getattr(self._stt, "_groq_client", None) is not None
                 else "google-web-speech"
             ),
             "transcription_duration_ms": self._last_stt_duration_ms,
+            "stt_escalated": self._last_stt_escalated,
+            "stt_confidence_logprob": self._last_stt_logprob,
+            "stt_no_speech_prob": self._last_stt_no_speech_prob,
+            "vad_engine": self._vad.engine_name,
+            "vad_speech_prob": round(self._vad.last_prob, 3),
+            "vad_threshold": self._vad_config.speech_prob_threshold,
+            "pre_roll_ms": self._vad_config.pre_roll_ms,
+            "post_roll_ms": self._vad_config.post_roll_ms,
+            "silence_timeout_short_ms": self._vad_config.short_silence_ms,
+            "silence_timeout_long_ms": self._vad_config.long_silence_ms,
+            "clipping_detected": bool(self._last_audio_metrics.get("clipping_percent", 0.0) > 0.1),
+            "rejected_transcripts": (
+                self._stt.quality_gate.rejected_count
+                if hasattr(self._stt, "quality_gate")
+                else 0
+            ),
+            "last_rejection_reason": (
+                self._stt.quality_gate.last_rejection_reason
+                if hasattr(self._stt, "quality_gate")
+                else None
+            ),
+            "calibration": self._last_calibration,
+            "auto_startup_greeting": self._auto_startup_greeting,
+            "vocabulary_terms": (
+                self._stt.vocabulary.all_terms()
+                if hasattr(self._stt, "vocabulary")
+                else []
+            ),
             "recognition_error": self._last_error,
             "microphone_error": self._mic_error,
             "output_device_index": getattr(self._tts, "output_device_index", None),
@@ -495,24 +567,24 @@ class VoiceManager:
             return stream
 
     def _select_active_channels(self, frames_2d: np.ndarray) -> tuple[np.ndarray, list[float]]:
-        """Downmix only live hardware mic channels, excluding dead array channels."""
+        """Select dominant non-clipping hardware mic channel to avoid array comb filtering."""
         ch_rms = [
             float(np.sqrt(np.mean(frames_2d[:, c] * frames_2d[:, c])))
             for c in range(frames_2d.shape[1])
         ]
         if frames_2d.shape[1] == 1:
             return frames_2d[:, 0], ch_rms
-        max_rms = max(ch_rms) if ch_rms else 0.0
-        if max_rms > 1e-3:
-            active_cols = [c for c, val in enumerate(ch_rms) if val >= (0.35 * max_rms)]
-        else:
-            active_cols = list(range(frames_2d.shape[1]))
-        if not active_cols:
-            active_cols = [int(np.argmax(ch_rms))]
-        return np.mean(frames_2d[:, active_cols], axis=1), ch_rms
+        clip_fracs = [
+            float(np.mean(np.abs(frames_2d[:, c]) >= 32700.0))
+            for c in range(frames_2d.shape[1])
+        ]
+        clean_indices = [c for c, frac in enumerate(clip_fracs) if frac < 0.01]
+        candidates = clean_indices if clean_indices else list(range(frames_2d.shape[1]))
+        best_col = max(candidates, key=lambda c: ch_rms[c])
+        return frames_2d[:, best_col], ch_rms
 
     def _downmix_and_resample(self, pcm_bytes: bytes) -> list[bytes]:
-        """Continuous-phase downmix & downsample to 16 kHz mono frames (zero seam skips)."""
+        """Dominant-channel select + anti-aliased decimation to 16 kHz mono blocks."""
         if self._stream_channels == 1 and self._stream_samplerate == self.SAMPLE_RATE:
             return [pcm_bytes]
 
@@ -531,16 +603,14 @@ class VoiceManager:
                 or self._channel_energy_ema.shape != ch_energy.shape
             ):
                 self._channel_energy_ema = ch_energy.copy()
+                self._dominant_ch_idx = int(np.argmax(self._channel_energy_ema))
             else:
                 self._channel_energy_ema = 0.88 * self._channel_energy_ema + 0.12 * ch_energy
-            max_ema = float(np.max(self._channel_energy_ema))
-            if max_ema > 1e-3:
-                active_mask = self._channel_energy_ema >= (0.35 * max_ema)
-            else:
-                active_mask = np.ones(self._stream_channels, dtype=bool)
-            if not np.any(active_mask):
-                active_mask[int(np.argmax(self._channel_energy_ema))] = True
-            mono = np.mean(frames_2d[:, active_mask], axis=1)
+                cur = min(self._dominant_ch_idx, self._stream_channels - 1)
+                best = int(np.argmax(self._channel_energy_ema))
+                if self._channel_energy_ema[best] > self._channel_energy_ema[cur] * 1.15:
+                    self._dominant_ch_idx = best
+            mono = frames_2d[:, min(self._dominant_ch_idx, self._stream_channels - 1)]
         else:
             mono = samples
 
@@ -551,15 +621,18 @@ class VoiceManager:
                 else mono
             )
             step = float(self._stream_samplerate) / float(self.SAMPLE_RATE)
-            if tail.size < 4:
+            if tail.size < 6:
                 self._native_tail = tail
                 return []
+            # Lightweight 3-tap low-pass pre-filter [0.25, 0.5, 0.25] cuts high-band aliasing
+            filtered = tail.copy()
+            filtered[1:-1] = 0.25 * tail[:-2] + 0.5 * tail[1:-1] + 0.25 * tail[2:]
             positions = np.arange(self._stream_phase, float(tail.size - 2), step, dtype=np.float64)
             if positions.size == 0:
                 self._native_tail = tail
                 return []
             idx_base = np.arange(tail.size, dtype=np.float64)
-            resampled = np.interp(positions, idx_base, tail).astype(np.float32)
+            resampled = np.interp(positions, idx_base, filtered).astype(np.float32)
             consumed = int(positions[-1] + step)
             consumed = min(consumed, max(0, tail.size - 2))
             self._stream_phase = float(positions[-1] + step) - float(consumed)
@@ -699,13 +772,45 @@ class VoiceManager:
         self._emit("voice.status", self.status())
         return self.status()
 
+    def set_auto_startup_greeting(self, enabled: bool) -> None:
+        """Enable or disable automatic spoken introduction on launch."""
+        self._auto_startup_greeting = bool(enabled)
+
+    def set_custom_vocabulary(self, terms: list[str]) -> list[str]:
+        """Update configurable Indian-English/project contextual hints."""
+        if hasattr(self._stt, "set_custom_vocabulary"):
+            return self._stt.set_custom_vocabulary(terms)
+        return []
+
+    def mark_session_greeted(self, session_id: str | None) -> None:
+        """Mark an application launch ID as already greeted (survives backend restart)."""
+        if session_id and session_id.strip():
+            with self._startup_greeting_lock:
+                self._greeted_sessions.add(session_id.strip())
+                self._startup_greeting_triggered = True
+
+    def _activate_post_greeting_listening(self) -> None:
+        """Start continuous listening once startup greeting completes cleanly."""
+        if (
+            self._running
+            or self._loop is None
+            or self._loop.is_closed()
+            or self._command_callback is None
+        ):
+            return
+        try:
+            self.start(self._loop, continuous=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Post-greeting continuous listening failed to start: %s", exc)
+
     def trigger_listen(self, loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
         """Start voice service if inactive and jump straight to active command listening."""
+        self._auto_listen_pending = False
+        if self._tts.is_speaking:
+            self.interrupt_speech(reason="manual_listen")
         if not self._running:
             return self.start(loop, continuous=True)
         self._manual_listen_requested.set()
-        if self._tts.is_speaking:
-            self.interrupt_speech(reason="manual_listen")
         return self.status()
 
     def stop_listening_sync(self) -> dict[str, Any]:
@@ -736,6 +841,7 @@ class VoiceManager:
         if self._tts.is_speaking:
             self._was_interrupted = True
             self._tts.stop()
+            self._speak_finished_event.set()
             self._transition_async(AssistantState.INTERRUPTED, reason=reason, force=True)
             self._emit("voice.interrupted", {"reason": reason})
 
@@ -795,12 +901,15 @@ class VoiceManager:
 
     def trigger_startup_greeting_once(
         self,
-        text: str,
+        text: str = "",
         *,
         frontend_ready: bool = True,
         avatar_ready: bool = True,
+        session_id: str | None = None,
+        auto_listen_after: bool | None = None,
+        allow_when_disabled: bool = False,
     ) -> dict[str, Any]:
-        """Idempotently trigger the one-time startup introduction after TTS provider settles."""
+        """Idempotently trigger one-time startup intro, then enter continuous listening."""
         with self._startup_greeting_lock:
             if frontend_ready:
                 self._startup.mark("frontend_ready", detail="Frontend active")
@@ -811,7 +920,15 @@ class VoiceManager:
             ):
                 self._tts.probe_audio_output()
             st = self.status()
-            if self._startup_greeting_triggered:
+            sid_clean = session_id.strip() if session_id else ""
+            should_listen = (
+                self._auto_listen_after_greeting
+                if auto_listen_after is None
+                else bool(auto_listen_after)
+            )
+            if self._startup_greeting_triggered or (
+                sid_clean and sid_clean in self._greeted_sessions
+            ):
                 return {
                     "started": False,
                     "already_triggered": True,
@@ -819,6 +936,23 @@ class VoiceManager:
                     "speech_id": None,
                     "status": st,
                     "startup_status": self._startup.snapshot(),
+                }
+            if not self._auto_startup_greeting and not allow_when_disabled:
+                if sid_clean:
+                    self._greeted_sessions.add(sid_clean)
+                self._startup_greeting_triggered = True
+                self._startup.mark("greeting_finished", detail="disabled_by_setting")
+                snap = self._startup.snapshot()
+                self._emit("voice.startup_status", snap)
+                if should_listen:
+                    self._activate_post_greeting_listening()
+                return {
+                    "started": False,
+                    "already_triggered": True,
+                    "waiting_for_provider": False,
+                    "speech_id": None,
+                    "status": self.status(),
+                    "startup_status": snap,
                 }
             if st.get("tts_provider_status") == "loading":
                 return {
@@ -829,11 +963,25 @@ class VoiceManager:
                     "status": st,
                     "startup_status": self._startup.snapshot(),
                 }
-            if (
-                not self._tts.is_available
-                or self._tts.is_speaking
-                or self._state.state != AssistantState.IDLE
-            ):
+            out_ready = getattr(self._tts, "audio_output_ready", self._tts.is_available)
+            if not self._tts.is_available or not out_ready:
+                if sid_clean:
+                    self._greeted_sessions.add(sid_clean)
+                self._startup_greeting_triggered = True
+                self._startup.set_failed("Audio output device unavailable")
+                snap = self._startup.snapshot()
+                self._emit("voice.startup_status", snap)
+                if should_listen:
+                    self._activate_post_greeting_listening()
+                return {
+                    "started": False,
+                    "already_triggered": False,
+                    "waiting_for_provider": False,
+                    "speech_id": None,
+                    "status": self.status(),
+                    "startup_status": snap,
+                }
+            if self._tts.is_speaking or self._state.state != AssistantState.IDLE:
                 return {
                     "started": False,
                     "already_triggered": False,
@@ -842,16 +990,26 @@ class VoiceManager:
                     "status": st,
                     "startup_status": self._startup.snapshot(),
                 }
+
+            effective_text = text.strip() or build_startup_greeting_text(
+                tts_provider=str(st.get("tts_provider", "f5_tts")),
+                audio_output_ready=bool(out_ready),
+                mic_available=len(list_input_devices()) > 0,
+            )
             self._startup_greeting_triggered = True
+            if sid_clean:
+                self._greeted_sessions.add(sid_clean)
+            self._auto_listen_pending = should_listen
             sid = f"intro-{uuid.uuid4().hex[:8]}"
             self._startup.mark("greeting_requested", detail=f"speech_id={sid}")
             started = self.speak_response(
-                text,
+                effective_text,
                 wait=False,
                 kind="startup_greeting",
                 speech_id=sid,
             )
             if not started:
+                self._auto_listen_pending = False
                 self._startup_greeting_triggered = False
                 self._startup.set_failed("TTS rejected startup greeting")
             snap = self._startup.snapshot()
@@ -865,7 +1023,135 @@ class VoiceManager:
                 "startup_status": snap,
             }
 
-    def run_mic_test(self, duration_seconds: float = 4.5) -> dict[str, Any]:
+    def calibrate_microphone(
+        self,
+        *,
+        ambient_seconds: float = 1.5,
+        speech_seconds: float = 3.0,
+    ) -> dict[str, Any]:
+        """Measure ambient floor + user speaking RMS, SNR, clipping, and tune VAD thresholds."""
+        with self._mic_test_lock:
+            while not self._mic_test_queue.empty():
+                try:
+                    self._mic_test_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+            temp_stream: sd.RawInputStream | None = None
+            amb_frames: list[bytes] = []
+            speech_frames: list[bytes] = []
+            frame_secs = self.BLOCK_SIZE / float(self.SAMPLE_RATE)
+            amb_target = max(8, int(ambient_seconds / frame_secs))
+            speech_target = max(12, int(speech_seconds / frame_secs))
+            started_temp = False
+
+            try:
+                self._mic_test_active = True
+                if not self._running:
+                    def _cal_cb(indata: Any, _f: int, _t: Any, _s: Any) -> None:
+                        for chunk in self._downmix_and_resample(bytes(indata)):
+                            if not self._mic_test_queue.full():
+                                self._mic_test_queue.put_nowait(chunk)
+                            self._live_input_rms = compute_rms(chunk)
+
+                    temp_stream = self._open_input_stream(_cal_cb)
+                    started_temp = True
+                    self._mic_ready = True
+                    self._mic_error = None
+
+                amb_deadline = time.monotonic() + ambient_seconds + 0.5
+                while len(amb_frames) < amb_target and time.monotonic() < amb_deadline:
+                    try:
+                        amb_frames.append(self._mic_test_queue.get(timeout=0.1))
+                    except queue.Empty:
+                        continue
+
+                self._emit(
+                    "voice.calibration_phase",
+                    {"phase": "speech", "prompt": "Speak naturally for 3 seconds..."},
+                )
+                sp_deadline = time.monotonic() + speech_seconds + 0.5
+                while len(speech_frames) < speech_target and time.monotonic() < sp_deadline:
+                    try:
+                        speech_frames.append(self._mic_test_queue.get(timeout=0.1))
+                    except queue.Empty:
+                        continue
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"Microphone calibration failed: {exc}"
+                self._mic_error = err_msg
+                return {"status": "error", "error": err_msg}
+            finally:
+                self._mic_test_active = False
+                if temp_stream is not None:
+                    try:
+                        temp_stream.stop()
+                        temp_stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if started_temp and not self._running:
+                    self._mic_ready = False
+
+            amb_rms, base_thresh = calibrate_threshold(amb_frames, self._sensitivity)
+            sp_rms_list = [compute_rms(f) for f in speech_frames if f]
+            voiced_vals = sorted(r for r in sp_rms_list if r > amb_rms * 1.4)
+            speech_rms = float(np.median(voiced_vals)) if voiced_vals else float(
+                np.max(sp_rms_list) if sp_rms_list else amb_rms
+            )
+            all_arr = (
+                np.frombuffer(b"".join(speech_frames), dtype=np.int16)
+                if speech_frames
+                else np.zeros(0, dtype=np.int16)
+            )
+            speech_peak = int(np.max(np.abs(all_arr))) if all_arr.size else 0
+            clip_pct = (
+                round(float(np.sum(np.abs(all_arr) >= 32700) * 100.0 / all_arr.size), 3)
+                if all_arr.size
+                else 0.0
+            )
+            snr_db = round(20.0 * float(np.log10(max(speech_rms, 1.0) / max(amb_rms, 1.0))), 1)
+
+            # Recommend threshold safely between ambient floor and active speech median
+            if speech_rms > amb_rms * 1.8:
+                rec_thresh = max(amb_rms * 2.1, amb_rms + (speech_rms - amb_rms) * 0.28, 95.0)
+                ratio_margin = rec_thresh / max(amb_rms, 40.0) - 2.0
+                rec_sens = max(0.25, min(0.85, 1.15 - ratio_margin * 0.35))
+            else:
+                rec_thresh = base_thresh
+                rec_sens = self._sensitivity
+
+            self._ambient_rms = amb_rms
+            self._speech_threshold = float(rec_thresh)
+            self._sensitivity = round(float(rec_sens), 2)
+
+            signal_quality = (
+                "clipping"
+                if clip_pct > 0.5
+                else (
+                    "very_low_signal"
+                    if speech_rms < 130.0
+                    else ("good" if snr_db >= 10.0 else "noisy_environment")
+                )
+            )
+            cal_report = {
+                "status": "ok",
+                "mic_name": self._active_mic_name,
+                "ambient_rms": round(amb_rms, 1),
+                "speech_rms": round(speech_rms, 1),
+                "speech_peak": speech_peak,
+                "estimated_snr_db": snr_db,
+                "clipping_percent": clip_pct,
+                "clipping_detected": clip_pct > 0.5,
+                "recommended_threshold": round(float(rec_thresh), 1),
+                "recommended_sensitivity": self._sensitivity,
+                "signal_quality": signal_quality,
+            }
+            self._last_calibration = cal_report
+            self._emit("voice.status", self.status())
+            return cal_report
+
+    def run_mic_test(
+        self, duration_seconds: float = 4.5, *, expected_text: str = ""
+    ) -> dict[str, Any]:
         """Record a short standalone sample from the configured mic and return STT diagnostics."""
         with self._mic_test_lock:
             while not self._mic_test_queue.empty():
@@ -996,17 +1282,34 @@ class VoiceManager:
             self._last_stt_provider = stt.provider
             self._last_stt_model = getattr(stt, "model", "") or self._last_stt_model
             self._last_stt_duration_ms = stt_ms
+            self._last_stt_escalated = bool(getattr(stt, "escalated", False))
+            self._last_stt_logprob = getattr(stt, "avg_logprob", None)
+            self._last_stt_no_speech_prob = getattr(stt, "no_speech_prob", None)
             if stt.status == "ok" and stt.text.strip():
                 self._last_transcript = stt.text.strip()
                 self._last_error = None
             elif stt.error:
                 self._last_error = stt.error
 
+            transcript_text = stt.text.strip()
+            wer_val: float | None = None
+            cer_val: float | None = None
+            if expected_text.strip() and transcript_text:
+                wer_val, cer_val = compute_wer_cer(expected_text.strip(), transcript_text)
+
             return {
                 "status": stt.status,
-                "transcript": stt.text.strip(),
+                "transcript": transcript_text,
+                "raw_transcript": getattr(stt, "raw_text", transcript_text),
+                "expected_text": expected_text.strip() or None,
+                "wer": wer_val,
+                "cer": cer_val,
                 "provider": stt.provider,
                 "stt_model": getattr(stt, "model", ""),
+                "escalated": self._last_stt_escalated,
+                "avg_logprob": self._last_stt_logprob,
+                "no_speech_prob": self._last_stt_no_speech_prob,
+                "gate_reason": getattr(stt, "gate_reason", None),
                 "duration_ms": stt_ms,
                 "peak_rms": float(metrics["processed_peak"]),
                 "avg_rms": float(metrics["processed_rms"]),
@@ -1104,6 +1407,50 @@ class VoiceManager:
             self._loop,
         )
 
+    def _transition_begin_processing_async(self, *, reason: str = "stt.transcribing") -> None:
+        """Serialize transition to PROCESSING cleanly (preempting lingering SPEAKING if needed)."""
+        if self._loop is None or self._loop.is_closed():
+            return
+        coro = self._state.begin_processing(reason=reason)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is self._loop:
+            self._loop.create_task(coro)
+            return
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            fut.result(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _finish_speaking_async(
+        self,
+        target: AssistantState,
+        *,
+        expected_turn_id: int | None = None,
+        reason: str = "tts.finished",
+    ) -> None:
+        """Release SPEAKING via serialized turn-checked state machine transition."""
+        if self._loop is None or self._loop.is_closed():
+            return
+        coro = self._state.finish_speaking(
+            target, expected_turn_id=expected_turn_id, reason=reason
+        )
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is self._loop:
+            self._loop.create_task(coro)
+            return
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            fut.result(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _transition_async(
         self,
         target: AssistantState,
@@ -1131,6 +1478,8 @@ class VoiceManager:
 
     def _handle_tts_start(self, text: str) -> None:
         self._interruption.mark_tts_started()
+        if hasattr(self._stt, "record_spoken_tts"):
+            self._stt.record_spoken_tts(text)
         self._speak_finished_event.clear()
         self._transition_async(AssistantState.SPEAKING, reason="tts.started", force=True)
         if not hasattr(self._tts, "_on_speech_meta") or self._tts._on_speech_meta is None:
@@ -1185,7 +1534,14 @@ class VoiceManager:
                 if self._running and self._voice_mode == "continuous"
                 else AssistantState.IDLE
             )
-            self._transition_async(next_state, reason="tts.finished", force=True)
+            self._finish_speaking_async(next_state, reason="tts.finished")
+        if self._auto_listen_pending:
+            self._auto_listen_pending = False
+            threading.Thread(
+                target=self._activate_post_greeting_listening,
+                name="jarvis-post-greeting-listen",
+                daemon=True,
+            ).start()
 
     def _handle_tts_error(self, message: str) -> None:
         self._last_error = message
@@ -1209,19 +1565,15 @@ class VoiceManager:
         idle_timeout: float,
         seed_frames: list[bytes] | None = None,
     ) -> bytes | None:
-        """Capture one spoken command using energy/VAD segmentation with click rejection."""
-        utterance: list[bytes] = list(seed_frames or [])
-        pre_roll: deque[bytes] = deque(maxlen=16)
-        speaking = bool(utterance)
-        silent_frames = 0
-        onset_streak = 0
-        max_utterance_frames = 370  # ~12s max phrase limit at 32ms/frame
+        """Capture one spoken command using Silero VAD / DSP endpointing with click rejection."""
+        self._vad.reset()
+        detector = SpeechEndpointDetector(
+            self._vad, self._vad_config, seed_frames=seed_frames
+        )
         start_time = time.monotonic()
-        t_vad_start: float = start_time - 0.5 if speaking else start_time
-
         self._last_utterance_window = None
         self._vad_listening = True
-        self._is_recording_utterance = speaking
+        self._is_recording_utterance = bool(seed_frames)
         try:
             while not self._stop_event.is_set():
                 if self._mic_test_active:
@@ -1229,48 +1581,65 @@ class VoiceManager:
                     continue
                 if self._tts.is_speaking:
                     return None
-                if not speaking and (time.monotonic() - start_time) >= idle_timeout:
+                if not detector.is_speaking and (time.monotonic() - start_time) >= idle_timeout:
                     return None
 
                 try:
                     frame = self._audio_queue.get(timeout=0.1)
+                    self._consecutive_empty_reads = 0
                 except queue.Empty:
+                    self._consecutive_empty_reads += 1
+                    if (
+                        self._consecutive_empty_reads >= 35
+                        and self._stream is not None
+                        and getattr(self._stream, "active", True) is False
+                    ):
+                        self._recover_mic_stream()
                     continue
 
                 rms = compute_rms(frame)
-                if not speaking:
-                    pre_roll.append(frame)
-                    if rms >= self._speech_threshold:
-                        onset_streak += 1
-                        onset_strong = max(
-                            self._speech_threshold * 1.45,
-                            self._ambient_rms * 4.0,
+                res = detector.process_frame(
+                    frame,
+                    rms=rms,
+                    speech_threshold=self._speech_threshold,
+                    ambient_rms=self._ambient_rms,
+                )
+                self._is_recording_utterance = res.is_speech_active
+                if res.utterance_pcm is not None:
+                    if res.vad_start_ts is not None and res.vad_end_ts is not None:
+                        self._last_utterance_window = (
+                            res.vad_start_ts,
+                            res.vad_end_ts,
+                            start_time,
                         )
-                        if onset_streak >= 2 or rms >= onset_strong:
-                            speaking = True
-                            self._is_recording_utterance = True
-                            t_vad_start = max(start_time - 0.52, time.monotonic() - 0.52)
-                            utterance.extend(pre_roll)
-                            silent_frames = 0
-                    else:
-                        onset_streak = 0
-                else:
-                    utterance.append(frame)
-                    if rms >= max(self._speech_threshold * 0.42, self._ambient_rms * 1.65):
-                        silent_frames = 0
-                    else:
-                        silent_frames += 1
-
-                    silence_limit = 15 if len(utterance) >= 18 else 22
-                    if silent_frames >= silence_limit or len(utterance) >= max_utterance_frames:
-                        t_vad_end = time.monotonic()
-                        self._last_utterance_window = (t_vad_start, t_vad_end, start_time)
-                        return b"".join(utterance)
+                    return res.utterance_pcm
         finally:
             self._vad_listening = False
             self._is_recording_utterance = False
 
         return None
+
+    def _recover_mic_stream(self) -> None:
+        """Attempt clean single-stream recovery if Windows microphone disconnected temporarily."""
+        if not self._running or self._stop_event.is_set():
+            return
+        try:
+            if self._stream is not None:
+                try:
+                    self._stream.stop()
+                    self._stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._stream = None
+            self._stream = self._open_input_stream(self._audio_callback)
+            self._mic_ready = True
+            self._mic_error = None
+            self._consecutive_empty_reads = 0
+            self._emit("voice.status", self.status())
+        except Exception as exc:  # noqa: BLE001
+            self._mic_ready = False
+            self._mic_error = f"Microphone disconnected: {exc}"
+            self._emit("voice.status", self.status())
 
     def _drain_post_tts_echo(self, delay_seconds: float = 0.28) -> None:
         """Allow speaker reverb to decay, purge buffered echo PCM, and reset wake recognizer."""
@@ -1302,7 +1671,7 @@ class VoiceManager:
             return None
         fut = asyncio.run_coroutine_threadsafe(self._command_callback(text), self._loop)
         try:
-            return fut.result(timeout=45.0)
+            return fut.result(timeout=120.0)
         except Exception as exc:  # noqa: BLE001
             self._last_error = f"Voice command execution failed: {exc}"
             self._emit("voice.error", {"message": self._last_error})
@@ -1359,7 +1728,8 @@ class VoiceManager:
         barge_captured: list[bytes] | None = None
         try:
             while not fut.done() and not self._stop_event.is_set():
-                if (time.perf_counter() - t_ai0) > 45.0:
+                if (time.perf_counter() - t_ai0) > 120.0:
+                    fut.cancel()
                     raise TimeoutError("Voice command streaming timed out")
                 try:
                     frame = self._audio_queue.get(timeout=0.04)
@@ -1377,12 +1747,14 @@ class VoiceManager:
                         break
 
             if not fut.done() and barge_captured is not None:
+                fut.cancel()
                 return barge_captured
 
-            reply_text = fut.result(timeout=5.0)
+            reply_text = fut.result(timeout=10.0)
         except Exception as exc:  # noqa: BLE001
             if stream_handle is not None:
                 stream_handle.finish()
+            self._speak_finished_event.set()
             self._last_error = f"Voice command execution failed: {exc}"
             self._emit("voice.error", {"message": self._last_error})
             self._transition_async(AssistantState.ERROR, reason="command.error", force=True)
@@ -1455,7 +1827,15 @@ class VoiceManager:
                     )
                 try:
                     frame = self._audio_queue.get(timeout=0.1)
+                    self._consecutive_empty_reads = 0
                 except queue.Empty:
+                    self._consecutive_empty_reads += 1
+                    if (
+                        self._consecutive_empty_reads >= 35
+                        and self._stream is not None
+                        and getattr(self._stream, "active", True) is False
+                    ):
+                        self._recover_mic_stream()
                     continue
 
                 if self._tts.is_speaking:
@@ -1522,7 +1902,7 @@ class VoiceManager:
                 continue
 
             t_speech_end = time.perf_counter()
-            self._transition_async(AssistantState.PROCESSING, reason="stt.transcribing", force=True)
+            self._transition_begin_processing_async(reason="stt.transcribing")
             hq_pcm = pcm_utterance
             if self._last_utterance_window is not None:
                 v_start, v_end, cap_t0 = self._last_utterance_window
@@ -1538,14 +1918,31 @@ class VoiceManager:
             self._last_stt_provider = stt.provider
             self._last_stt_model = getattr(stt, "model", "") or self._last_stt_model
             self._last_stt_duration_ms = round((t_stt_done - t_speech_end) * 1000.0, 1)
+            self._last_stt_escalated = bool(getattr(stt, "escalated", False))
+            self._last_stt_logprob = getattr(stt, "avg_logprob", None)
+            self._last_stt_no_speech_prob = getattr(stt, "no_speech_prob", None)
 
             if stt.status == "unknown_speech":
+                continue
+            if stt.status == "uncertain_speech":
+                self._emit(
+                    "voice.transcript_rejected",
+                    {
+                        "raw_text": getattr(stt, "raw_text", ""),
+                        "reason": getattr(stt, "gate_reason", "uncertain_speech"),
+                        "model": getattr(stt, "model", ""),
+                    },
+                )
+                self.speak_response(UNCERTAIN_REPEAT_PROMPT, wait=True)
+                self._drain_post_tts_echo()
                 continue
             if stt.status in {"network_error", "error"}:
                 self._last_error = stt.error or "Speech recognition failed"
                 self._emit("voice.error", {"message": self._last_error})
                 continue
 
+            if stt.status == "ok":
+                self._last_error = None
             transcript = stt.text.strip()
             if not transcript or self._interruption.is_duplicate(transcript):
                 continue
@@ -1553,7 +1950,13 @@ class VoiceManager:
             self._last_transcript = transcript
             self._emit(
                 "voice.transcript",
-                {"text": transcript, "provider": stt.provider, "confidence": stt.confidence},
+                {
+                    "text": transcript,
+                    "provider": stt.provider,
+                    "model": getattr(stt, "model", ""),
+                    "escalated": getattr(stt, "escalated", False),
+                    "confidence": stt.confidence,
+                },
             )
 
             action = self._interruption.classify_phrase(transcript)

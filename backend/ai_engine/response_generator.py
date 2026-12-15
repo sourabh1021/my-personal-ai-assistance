@@ -6,15 +6,21 @@ from ai_engine.groq_client import AIServiceError
 from ai_engine.tool_registry import ToolOutput
 
 
-def _strip_markdown_for_speech(text: str, max_chars: int = 380) -> str:
-    """Condense Markdown-formatted output into natural sentences safe for TTS."""
-    cleaned = re.sub(r"```[\s\S]*?```", "", text)
+def _strip_markdown_for_speech(text: str, max_chars: int | None = None) -> str:
+    """Clean Markdown formatting into natural, complete sentences safe for UTF-8 TTS."""
+    cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", text)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"```[a-zA-Z0-9_-]*\s*[\s\S]*?```", " code example shown on screen ", cleaned)
     cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    cleaned = re.sub(r"^\s*[-*]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*•]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"(^|\n)\s*(\d+)\.\s+", r"\1\2: ", cleaned)
+    cleaned = re.sub(r"[*_~#>|]", " ", cleaned)
+    cleaned = re.sub(r"[\U00010000-\U0010FFFF\uD800-\uDFFF]", "", cleaned)
+    cleaned = cleaned.encode("utf-8", errors="ignore").decode("utf-8")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) <= max_chars:
+    if max_chars is None or len(cleaned) <= max_chars:
         return cleaned
     clipped = cleaned[:max_chars]
     last_end = max(clipped.rfind(". "), clipped.rfind("! "), clipped.rfind("? "))
@@ -117,9 +123,9 @@ class ResponseGenerator:
             "document_analyze",
             "visual_context_compare",
         }:
-            return _strip_markdown_for_speech(text, max_chars=380)
+            return _strip_markdown_for_speech(text, max_chars=None)
 
-        return _strip_markdown_for_speech(text, max_chars=420)
+        return _strip_markdown_for_speech(text, max_chars=None)
 
     def from_permission_denial(self, tool_name: str, reason: str) -> str:
         """Explain why an action was blocked or awaits confirmation."""

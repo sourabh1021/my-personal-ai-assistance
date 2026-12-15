@@ -21,6 +21,7 @@ import type {
   MediaStatus,
   MemoryCategory,
   MemoryItem,
+  MicCalibrationResult,
   MicTestResult,
   MonitorBounds,
   OcrResult,
@@ -237,11 +238,33 @@ export function fetchVoiceDiagnostics(): Promise<VoiceDiagnostics> {
   return requestJson<VoiceDiagnostics>("/api/voice/diagnostics");
 }
 
-export function runMicTest(durationSeconds = 4.5): Promise<MicTestResult> {
+export function updatePublicSettings(payload: {
+  auto_startup_greeting?: boolean;
+  custom_vocabulary?: string[];
+}): Promise<PublicSettings> {
+  return requestJson<PublicSettings>("/api/settings", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function runMicTest(durationSeconds = 4.5, expectedText = ""): Promise<MicTestResult> {
   return requestJson<MicTestResult>("/api/voice/mic-test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ duration_seconds: durationSeconds }),
+    body: JSON.stringify({ duration_seconds: durationSeconds, expected_text: expectedText }),
+  });
+}
+
+export function calibrateMicrophone(
+  ambientSeconds = 1.5,
+  speechSeconds = 3.0
+): Promise<MicCalibrationResult> {
+  return requestJson<MicCalibrationResult>("/api/voice/calibrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ambient_seconds: ambientSeconds, speech_seconds: speechSeconds }),
   });
 }
 
@@ -289,7 +312,12 @@ export function speakSample(
 
 export function triggerStartupGreeting(
   text?: string,
-  options?: { frontend_ready?: boolean; avatar_ready?: boolean }
+  options?: {
+    frontend_ready?: boolean;
+    avatar_ready?: boolean;
+    session_id?: string;
+    auto_listen_after?: boolean;
+  }
 ): Promise<{
   started: boolean;
   already_triggered: boolean;
@@ -305,6 +333,10 @@ export function triggerStartupGreeting(
       ...(text ? { text } : {}),
       frontend_ready: options?.frontend_ready ?? true,
       avatar_ready: options?.avatar_ready ?? true,
+      ...(options?.session_id ? { session_id: options.session_id } : {}),
+      ...(options?.auto_listen_after !== undefined
+        ? { auto_listen_after: options.auto_listen_after }
+        : {}),
     }),
   });
 }

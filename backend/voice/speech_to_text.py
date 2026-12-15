@@ -3,7 +3,6 @@
 import io
 import json
 import logging
-import re
 import time
 import wave
 from dataclasses import dataclass
@@ -12,6 +11,9 @@ from typing import Any
 import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
+
+from voice.transcript_gate import TranscriptQualityGate, is_plausible_english_transcript
+from voice.vocabulary import VoiceVocabulary
 
 logger = logging.getLogger("jarvis.voice.stt")
 
@@ -32,12 +34,19 @@ class STTResult:
     """Structured speech-to-text transcription outcome."""
 
     text: str
-    status: str  # 'ok' | 'unknown_speech' | 'network_error' | 'error'
+    status: str  # 'ok' | 'uncertain_speech' | 'unknown_speech' | 'network_error' | 'error'
     provider: str
     model: str = ""
     confidence: float | None = None
     error: str | None = None
     latency_ms: float | None = None
+    raw_text: str = ""
+    avg_logprob: float | None = None
+    no_speech_prob: float | None = None
+    compression_ratio: float | None = None
+    escalated: bool = False
+    gate_reason: str | None = None
+    uncertain: bool = False
 
 
 def list_input_devices() -> list[AudioDeviceInfo]:
@@ -156,17 +165,17 @@ def sinc_resample_mono(
 
 
 def highpass_80hz(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
-    """Remove DC offset and <80 Hz desk/fan rumble without attenuating speech."""
+    """Remove DC offset and <80 Hz desk/fan rumble without attenuating speech consonants."""
     samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
     if samples.size < 4:
         return pcm_bytes
-    # 1st-order RC high-pass: R*C = 1 / (2*pi*80)
+    # Remove slow electrical/hardware DC bias cleanly before filtering
+    samples = samples - float(np.mean(samples))
     rc = 1.0 / (2.0 * np.pi * 80.0)
     dt = 1.0 / float(max(8000, sample_rate))
     alpha = rc / (rc + dt)
     out = np.empty_like(samples)
     out[0] = 0.0
-    # Vectorized via IIR difference equation: diff = alpha * (x[n] - x[n-1])
     diff = np.empty_like(samples)
     diff[0] = 0.0
     diff[1:] = samples[1:] - samples[:-1]
@@ -193,7 +202,7 @@ def calibrate_threshold(
 
 
 class SpeechToTextEngine:
-    """Low-latency STT supporting warm Groq Whisper, Google SpeechRecognition, and offline Vosk."""
+    """Hybrid ASR supporting Groq Whisper v3/turbo, TranscriptQualityGate, Google & Vosk."""
 
     def __init__(
         self,
@@ -201,18 +210,50 @@ class SpeechToTextEngine:
         vosk_model: Any = None,
         language: str = "en-US",
         groq_api_key: str = "",
+        primary_model: str = "whisper-large-v3",
+        secondary_model: str = "whisper-large-v3-turbo",
+        quality_gate: TranscriptQualityGate | None = None,
+        vocabulary: VoiceVocabulary | None = None,
     ) -> None:
         self._recognizer = sr.Recognizer()
         self._vosk_model = vosk_model
         self._language = language
+        self._primary_model = primary_model.strip() or "whisper-large-v3"
+        self._secondary_model = secondary_model.strip() or "whisper-large-v3-turbo"
+        self._quality_gate = quality_gate or TranscriptQualityGate()
+        self._vocabulary = vocabulary or VoiceVocabulary()
         self._groq_client: Any = None
         if groq_api_key.strip():
             try:
                 from groq import Groq
 
-                self._groq_client = Groq(api_key=groq_api_key.strip(), timeout=8.0)
+                self._groq_client = Groq(api_key=groq_api_key.strip(), timeout=12.0)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Optional Groq Whisper client init skipped: %s", exc)
+
+    @property
+    def primary_model(self) -> str:
+        return self._primary_model
+
+    @property
+    def secondary_model(self) -> str:
+        return self._secondary_model
+
+    @property
+    def quality_gate(self) -> TranscriptQualityGate:
+        return self._quality_gate
+
+    @property
+    def vocabulary(self) -> VoiceVocabulary:
+        return self._vocabulary
+
+    def set_custom_vocabulary(self, terms: list[str]) -> list[str]:
+        """Update contextual Indian-English & project vocabulary hints safely."""
+        return self._vocabulary.set_custom_terms(terms)
+
+    def record_spoken_tts(self, text: str) -> None:
+        """Inform TranscriptQualityGate about spoken TTS to reject speaker echo bleed."""
+        self._quality_gate.record_spoken_tts(text)
 
     def warm_async(self) -> None:
         """Warm TLS keep-alive session to Groq API in background so Turn 1 STT is instant."""
@@ -235,47 +276,31 @@ class SpeechToTextEngine:
 
     @staticmethod
     def _normalize_pcm(pcm_bytes: bytes) -> bytes:
-        """Apply conservative gain (max 3.5x) on quiet speech without clipping or noise boost."""
+        """Apply percentile-safe conservative gain without clipping or boosting silence."""
         samples = np.frombuffer(pcm_bytes, dtype=np.int16)
         if samples.size == 0:
             return pcm_bytes
-        peak = int(np.max(np.abs(samples)))
-        if peak < 160 or peak >= 7500:
+        abs_samples = np.abs(samples).astype(np.float32)
+        p995 = float(np.percentile(abs_samples, 99.5))
+        rms = float(np.sqrt(np.mean(abs_samples * abs_samples)))
+        if p995 < 160.0 or (rms >= 2600.0 and p995 >= 7500.0):
             return pcm_bytes
-        gain = min(3.5, 11000.0 / float(peak))
-        scaled = np.clip(samples.astype(np.float32) * gain, -32767.0, 32767.0).astype(np.int16)
-        return scaled.tobytes()
+        if p995 >= 14500.0:
+            return pcm_bytes
+        gain = min(3.5, 11000.0 / max(p995, 1.0))
+        scaled = samples.astype(np.float32) * gain
+        # Soft-limit extreme isolated plosive peaks while keeping speech linear
+        over = np.abs(scaled) > 30000.0
+        if np.any(over):
+            scaled[over] = np.sign(scaled[over]) * (
+                30000.0 + 2700.0 * np.tanh((np.abs(scaled[over]) - 30000.0) / 4000.0)
+            )
+        return np.clip(scaled, -32767.0, 32767.0).astype(np.int16).tobytes()
 
     @staticmethod
     def _is_plausible_english_transcript(text: str) -> bool:
         """Reject cross-script Whisper noise and foreign-script glitches when expecting English."""
-        stripped = text.strip()
-        if not stripped:
-            return False
-        letters = [ch for ch in stripped if ch.isalpha()]
-        if not letters:
-            return False
-        ascii_letters = sum(1 for ch in letters if ("a" <= ch.lower() <= "z"))
-        if (ascii_letters / len(letters)) < 0.75:
-            return False
-        words = stripped.split()
-        # Reject short <=3-word foreign-diacritic noise hallucinations ("Léan eso", "Pósmusik")
-        has_non_ascii_letter = any(not ("a" <= ch.lower() <= "z") for ch in letters)
-        if has_non_ascii_letter and len(words) <= 3:
-            return False
-        norm = re.sub(r"[^a-z\s]", "", stripped.lower()).strip()
-        if norm in {
-            "jarvis sourabh saiyaara youtube notepad",
-            "jarvis sourabh saiyaara youtube notepad pause music",
-            "thank you for watching",
-            "so",
-            "well",
-            "hmm",
-            "um",
-            "uh",
-        }:
-            return False
-        return True
+        return is_plausible_english_transcript(text)
 
     @staticmethod
     def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int) -> bytes:
@@ -287,48 +312,211 @@ class SpeechToTextEngine:
             wf.writeframes(pcm_bytes)
         return buf.getvalue()
 
-    def _transcribe_groq_whisper(self, pcm_bytes: bytes, sample_rate: int) -> str | None:
+    @staticmethod
+    def _extract_telemetry(resp: Any) -> tuple[float | None, float | None, float | None]:
+        segs = getattr(resp, "segments", None)
+        if not isinstance(segs, list) or not segs:
+            return None, None, None
+        lps = [float(s["avg_logprob"]) for s in segs if isinstance(s, dict) and "avg_logprob" in s]
+        nsps = [
+            float(s["no_speech_prob"])
+            for s in segs
+            if isinstance(s, dict) and "no_speech_prob" in s
+        ]
+        crs = [
+            float(s["compression_ratio"])
+            for s in segs
+            if isinstance(s, dict) and "compression_ratio" in s
+        ]
+        avg_lp = round(sum(lps) / len(lps), 3) if lps else None
+        max_nsp = round(max(nsps), 3) if nsps else None
+        max_cr = round(max(crs), 3) if crs else None
+        return avg_lp, max_nsp, max_cr
+
+    def _call_groq_whisper(
+        self, wav_bytes: bytes, model: str, lang: str
+    ) -> tuple[str | None, float | None, float | None, float | None, bool]:
+        """Return `(text, avg_logprob, no_speech_prob, compression_ratio, api_ok)`."""
         if self._groq_client is None:
-            return None
+            return None, None, None, None, False
         try:
-            wav_bytes = self._pcm_to_wav_bytes(pcm_bytes, sample_rate)
-            lang = self._language.split("-", 1)[0].lower() or "en"
+            prompt_text = self._vocabulary.build_whisper_prompt()
             resp = self._groq_client.audio.transcriptions.create(
                 file=("speech.wav", wav_bytes),
-                model="whisper-large-v3-turbo",
-                response_format="json",
+                model=model,
+                response_format="verbose_json",
                 language=lang,
-                prompt="JARVIS, Sourabh, Saiyaara, YouTube, Notepad.",
+                prompt=prompt_text,
                 temperature=0.0,
             )
             text = str(getattr(resp, "text", "") or "").strip()
-            if lang == "en" and text and not self._is_plausible_english_transcript(text):
-                logger.debug("Filtered non-English/hallucinated Whisper output")
-                return None
-            return text
+            avg_lp, max_nsp, max_cr = self._extract_telemetry(resp)
+            return text, avg_lp, max_nsp, max_cr, True
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Groq Whisper STT failed, falling back to SpeechRecognition: %s", exc)
+            logger.debug("Groq Whisper (%s) error: %s", model, exc)
+            return None, None, None, None, False
+
+    @staticmethod
+    def _provider_label_for_model(model: str) -> str:
+        return "groq_whisper_turbo" if "turbo" in model.lower() else "groq_whisper_v3"
+
+    def _transcribe_groq_hybrid(
+        self,
+        pcm_bytes: bytes,
+        sample_rate: int,
+        *,
+        audio_duration_ms: float,
+        audio_rms: float,
+    ) -> STTResult | None:
+        if self._groq_client is None:
             return None
 
+        wav_bytes = self._pcm_to_wav_bytes(pcm_bytes, sample_rate)
+        lang = self._language.split("-", 1)[0].lower() or "en"
+        t0 = time.perf_counter()
+
+        text1, lp1, nsp1, cr1, api1_ok = self._call_groq_whisper(
+            wav_bytes, self._primary_model, lang
+        )
+        if not api1_ok and self._secondary_model == self._primary_model:
+            return None
+
+        best_model = self._primary_model
+        best_text = text1 or ""
+        best_lp, best_nsp, best_cr = lp1, nsp1, cr1
+        escalated = False
+
+        decision1 = (
+            self._quality_gate.evaluate(
+                best_text,
+                audio_duration_ms=audio_duration_ms,
+                audio_rms=audio_rms,
+                avg_logprob=lp1,
+                no_speech_prob=nsp1,
+                compression_ratio=cr1,
+                language=lang,
+            )
+            if api1_ok
+            else None
+        )
+
+        word_count1 = len(best_text.split())
+        needs_escalation = (
+            (not api1_ok)
+            or (decision1 is not None and not decision1.accepted and decision1.uncertain)
+            or (lp1 is not None and lp1 < -0.68 and word_count1 >= 2)
+            or (nsp1 is not None and nsp1 > 0.58)
+        )
+
+        if (
+            needs_escalation
+            and self._secondary_model
+            and self._secondary_model != self._primary_model
+        ):
+            escalated = True
+            text2, lp2, nsp2, cr2, api2_ok = self._call_groq_whisper(
+                wav_bytes, self._secondary_model, lang
+            )
+            if api2_ok and text2:
+                decision2 = self._quality_gate.evaluate(
+                    text2,
+                    audio_duration_ms=audio_duration_ms,
+                    audio_rms=audio_rms,
+                    avg_logprob=lp2,
+                    no_speech_prob=nsp2,
+                    compression_ratio=cr2,
+                    language=lang,
+                )
+                take_second = False
+                if decision1 is None or not decision1.accepted:
+                    take_second = decision2.accepted or not best_text
+                elif (
+                    decision2.accepted
+                    and lp1 is not None
+                    and lp2 is not None
+                    and lp2 > lp1 + 0.08
+                ):
+                    take_second = True
+                if take_second:
+                    best_model = self._secondary_model
+                    best_text = text2
+                    best_lp, best_nsp, best_cr = lp2, nsp2, cr2
+                    decision1 = decision2
+            elif not api1_ok:
+                return None
+        elif not api1_ok:
+            return None
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if decision1 is None:
+            decision1 = self._quality_gate.evaluate(
+                best_text,
+                audio_duration_ms=audio_duration_ms,
+                audio_rms=audio_rms,
+                avg_logprob=best_lp,
+                no_speech_prob=best_nsp,
+                compression_ratio=best_cr,
+                language=lang,
+            )
+
+        provider = self._provider_label_for_model(best_model)
+        if decision1.accepted:
+            conf = (
+                round(max(0.0, min(1.0, 1.0 + (best_lp / 2.0))), 3)
+                if best_lp is not None
+                else None
+            )
+            return STTResult(
+                text=decision1.cleaned_text,
+                raw_text=decision1.raw_text,
+                status="ok",
+                provider=provider,
+                model=best_model,
+                confidence=conf,
+                latency_ms=latency_ms,
+                avg_logprob=best_lp,
+                no_speech_prob=best_nsp,
+                compression_ratio=best_cr,
+                escalated=escalated,
+                gate_reason="ok",
+                uncertain=False,
+            )
+
+        return STTResult(
+            text="",
+            raw_text=best_text,
+            status="uncertain_speech" if decision1.uncertain else "unknown_speech",
+            provider=provider,
+            model=best_model,
+            latency_ms=latency_ms,
+            avg_logprob=best_lp,
+            no_speech_prob=best_nsp,
+            compression_ratio=best_cr,
+            escalated=escalated,
+            gate_reason=decision1.reason,
+            uncertain=decision1.uncertain,
+        )
+
     def transcribe_pcm(self, pcm_bytes: bytes, sample_rate: int = 16000) -> STTResult:
-        """Transcribe 16-bit mono PCM bytes using fast Groq Whisper or SpeechRecognition."""
+        """Preprocess 16-bit mono PCM and run Hybrid Groq Whisper, Google, or Vosk STT."""
         if not pcm_bytes:
             return STTResult(text="", status="unknown_speech", provider="speech_recognition")
 
         t0 = time.perf_counter()
+        n_samples = len(pcm_bytes) / 2.0
+        audio_duration_ms = round((n_samples / float(max(8000, sample_rate))) * 1000.0, 1)
         filtered_pcm = highpass_80hz(pcm_bytes, sample_rate)
         norm_pcm = self._normalize_pcm(filtered_pcm)
+        proc_rms = compute_rms(norm_pcm)
 
-        whisper_text = self._transcribe_groq_whisper(norm_pcm, sample_rate)
-        if whisper_text:
-            return STTResult(
-                text=whisper_text,
-                status="ok",
-                provider="groq_whisper_turbo",
-                model="whisper-large-v3-turbo",
-                confidence=None,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-            )
+        hybrid = self._transcribe_groq_hybrid(
+            norm_pcm,
+            sample_rate,
+            audio_duration_ms=audio_duration_ms,
+            audio_rms=proc_rms,
+        )
+        if hybrid is not None:
+            return hybrid
 
         audio = sr.AudioData(norm_pcm, sample_rate, 2)
         try:

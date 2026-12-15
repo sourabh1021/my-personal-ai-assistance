@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 from sqlalchemy import event
@@ -225,6 +226,41 @@ class Database:
             yield conn
         finally:
             await conn.close()
+
+    async def get_user_setting(self, key: str, default: Any = None) -> Any:
+        """Read JSON-encoded preference from user_settings table safely."""
+        import json
+
+        async with self.connection() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT value_json FROM user_settings WHERE key = ?;", (key,)
+                )
+            ).fetchone()
+            if row is None:
+                return default
+            try:
+                return json.loads(str(row["value_json"]))
+            except Exception:  # noqa: BLE001
+                return default
+
+    async def set_user_setting(self, key: str, value: Any) -> None:
+        """Persist JSON-encoded preference into user_settings table."""
+        import json
+
+        payload = json.dumps(value)
+        async with self.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_settings (key, value_json, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = datetime('now');
+                """,
+                (key, payload),
+            )
+            await conn.commit()
 
     async def dispose(self) -> None:
         """Close pooled SQLAlchemy connections cleanly on shutdown."""

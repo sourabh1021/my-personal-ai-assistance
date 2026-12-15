@@ -62,6 +62,7 @@ class Settings(BaseSettings):
         alias="JARVIS_VOSK_MODEL_DIR",
     )
     voice_auto_start: bool = Field(default=False, alias="JARVIS_VOICE_AUTO_START")
+    auto_startup_greeting: bool = Field(default=True, alias="JARVIS_AUTO_STARTUP_GREETING")
     voice_device_index: int | None = Field(default=None, alias="JARVIS_VOICE_DEVICE_INDEX")
     tts_provider: Literal["f5_tts", "sapi5"] = Field(
         default="f5_tts", alias="JARVIS_TTS_PROVIDER"
@@ -73,6 +74,25 @@ class Settings(BaseSettings):
         default=None, alias="JARVIS_TTS_OUTPUT_DEVICE_INDEX"
     )
     conversation_timeout: float = Field(default=8.0, alias="JARVIS_CONVERSATION_TIMEOUT")
+    stt_primary_model: str = Field(
+        default="whisper-large-v3", alias="JARVIS_STT_PRIMARY_MODEL"
+    )
+    stt_secondary_model: str = Field(
+        default="whisper-large-v3-turbo", alias="JARVIS_STT_SECONDARY_MODEL"
+    )
+    stt_language: str = Field(default="en", alias="JARVIS_STT_LANGUAGE")
+    stt_custom_vocabulary_raw: str = Field(
+        default="", alias="JARVIS_STT_CUSTOM_VOCABULARY"
+    )
+    vad_model_path_raw: str = Field(
+        default="data/models/vad/silero_vad.onnx", alias="JARVIS_VAD_MODEL_PATH"
+    )
+    vad_threshold: float = Field(default=0.45, alias="JARVIS_VAD_THRESHOLD")
+    vad_pre_roll_ms: int = Field(default=560, alias="JARVIS_VAD_PRE_ROLL_MS")
+    vad_post_roll_ms: int = Field(default=224, alias="JARVIS_VAD_POST_ROLL_MS")
+    vad_min_speech_ms: int = Field(default=160, alias="JARVIS_VAD_MIN_SPEECH_MS")
+    vad_short_silence_ms: int = Field(default=480, alias="JARVIS_VAD_SHORT_SILENCE_MS")
+    vad_long_silence_ms: int = Field(default=980, alias="JARVIS_VAD_LONG_SILENCE_MS")
     tesseract_cmd: str = Field(default="", alias="TESSERACT_CMD")
 
     @property
@@ -104,6 +124,11 @@ class Settings(BaseSettings):
     def vision_models_dir(self) -> Path:
         """Resolve local ONNX vision models directory."""
         return self._resolve_path(self.vision_models_dir_raw)
+
+    @property
+    def vad_model_path(self) -> Path:
+        """Resolve local Silero VAD ONNX model path."""
+        return self._resolve_path(self.vad_model_path_raw)
 
     @property
     def resolved_tesseract_cmd(self) -> Path | None:

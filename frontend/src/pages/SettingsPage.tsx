@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, Mic, RefreshCw, Trash2, Volume2 } from "lucide-react";
 import {
+  calibrateMicrophone,
   clearDiagnosticAudio,
   fetchAudioDevices,
   fetchVoiceDiagnostics,
@@ -8,11 +9,13 @@ import {
   retryVoiceProvider,
   runMicTest,
   speakSample,
+  updatePublicSettings,
   updateVoiceConfig,
   verifyAiConnection,
 } from "../services/api";
 import type {
   AudioDevice,
+  MicCalibrationResult,
   MicTestResult,
   PublicSettings,
   TtsVoiceInfo,
@@ -20,6 +23,18 @@ import type {
   VoiceDiagnostics,
   VoiceStatus,
 } from "../types/jarvis";
+
+const TEST_SENTENCES = [
+  "Jarvis, open Google Chrome.",
+  "Search Google for machine learning tutorials.",
+  "Open my project folder.",
+  "Increase the volume a little.",
+  "Play some relaxing music on YouTube.",
+  "What is the weather in Bengaluru?",
+  "Open Visual Studio Code.",
+  "Can you explain this in simple English?",
+  "ChatGPT who is the Prime Minister of India?",
+];
 
 interface SettingsPageProps {
   settings: PublicSettings | null;
@@ -51,8 +66,13 @@ export function SettingsPage({
   const [ttsVolume, setTtsVolume] = useState<number>(1.0);
   const [ttsVoice, setTtsVoice] = useState<string>("");
   const [ttsProviderPref, setTtsProviderPref] = useState<"f5_tts" | "sapi5">("f5_tts");
+  const [autoStartupGreeting, setAutoStartupGreeting] = useState<boolean>(true);
+  const [customVocabInput, setCustomVocabInput] = useState<string>("");
   const [retryingProvider, setRetryingProvider] = useState(false);
   const [diagnostics, setDiagnostics] = useState<VoiceDiagnostics | null>(null);
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibrationResult, setCalibrationResult] = useState<MicCalibrationResult | null>(null);
+  const [expectedTestPhrase, setExpectedTestPhrase] = useState<string>(TEST_SENTENCES[0]);
   const [micTesting, setMicTesting] = useState(false);
   const [micTestResult, setMicTestResult] = useState<MicTestResult | null>(null);
   const [diagAudioVersion, setDiagAudioVersion] = useState<number>(0);
@@ -104,7 +124,20 @@ export function SettingsPage({
     if (voiceStatus.tts_provider_preferred) {
       setTtsProviderPref(voiceStatus.tts_provider_preferred);
     }
+    if (voiceStatus.auto_startup_greeting !== undefined) {
+      setAutoStartupGreeting(voiceStatus.auto_startup_greeting);
+    }
   }, [voiceStatus]);
+
+  useEffect(() => {
+    if (!settings) return;
+    if (settings.auto_startup_greeting !== undefined) {
+      setAutoStartupGreeting(settings.auto_startup_greeting);
+    }
+    if (settings.custom_vocabulary) {
+      setCustomVocabInput(settings.custom_vocabulary.join(", "));
+    }
+  }, [settings]);
 
   async function handleVerifyAi() {
     setVerifyingAi(true);
@@ -135,10 +168,19 @@ export function SettingsPage({
         tts_fallback_voice: ttsVoice,
         tts_output_device_index: outputDeviceIndex === "" ? null : Number(outputDeviceIndex),
       });
+      const vocabTerms = customVocabInput
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      await updatePublicSettings({
+        auto_startup_greeting: autoStartupGreeting,
+        custom_vocabulary: vocabTerms,
+      });
       onVoiceUpdated(updated);
+      await onRefresh();
       const nextDiag = await fetchVoiceDiagnostics().catch(() => null);
       if (nextDiag) setDiagnostics(nextDiag);
-      setSaveMessage("Voice configuration applied.");
+      setSaveMessage("Voice configuration and preferences applied.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save voice settings");
     }
@@ -172,7 +214,7 @@ export function SettingsPage({
     setError(null);
     setMicTestResult(null);
     try {
-      const res = await runMicTest(4.5);
+      const res = await runMicTest(4.5, expectedTestPhrase);
       setMicTestResult(res);
       if (res.diagnostic_audio_ready) {
         setDiagAudioVersion(Date.now());
@@ -183,6 +225,22 @@ export function SettingsPage({
       setError(err instanceof Error ? err.message : "Microphone test failed");
     } finally {
       setMicTesting(false);
+    }
+  }
+
+  async function handleCalibrateMic() {
+    setCalibrating(true);
+    setError(null);
+    try {
+      const res = await calibrateMicrophone(1.5, 3.0);
+      setCalibrationResult(res);
+      const nextDiag = await fetchVoiceDiagnostics().catch(() => null);
+      if (nextDiag) setDiagnostics(nextDiag);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Microphone calibration failed");
+    } finally {
+      setCalibrating(false);
     }
   }
 
@@ -461,6 +519,36 @@ export function SettingsPage({
               className="w-full accent-cyan-400"
             />
           </div>
+
+          <div className="sm:col-span-2">
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2.5 text-slate-200">
+              <input
+                type="checkbox"
+                checked={autoStartupGreeting}
+                onChange={(e) => setAutoStartupGreeting(e.target.checked)}
+                className="h-4 w-4 accent-cyan-400"
+              />
+              <span>
+                <span className="font-medium">Automatic Startup Greeting</span>
+                <span className="ml-2 text-slate-400">
+                  Speak time-aware intro once on launch and start continuous listening.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-slate-400">
+              Custom Indian English &amp; Project Vocabulary Hints (comma-separated)
+            </label>
+            <input
+              type="text"
+              value={customVocabInput}
+              onChange={(e) => setCustomVocabInput(e.target.value)}
+              placeholder="e.g. RNSIT, Sourabh, Saiyaara, FastAPI, MongoDB"
+              className="w-full rounded-lg border border-slate-700/80 bg-[#060a14] px-3 py-2 text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+            />
+          </div>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -488,15 +576,41 @@ export function SettingsPage({
               Live hardware telemetry and isolated speech recognition test without triggering JARVIS chat.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={!backendConnected || micTesting}
-            onClick={() => void handleRunMicTest()}
-            className="flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!backendConnected || calibrating || micTesting}
+              onClick={() => void handleCalibrateMic()}
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+            >
+              <Activity className={`h-3.5 w-3.5 ${calibrating ? "animate-spin" : ""}`} />
+              {calibrating ? "Calibrating (Quiet -> Speak)..." : "Calibrate Microphone"}
+            </button>
+            <button
+              type="button"
+              disabled={!backendConnected || micTesting || calibrating}
+              onClick={() => void handleRunMicTest()}
+              className="flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+            >
+              <Mic className={`h-3.5 w-3.5 ${micTesting ? "animate-pulse text-emerald-300" : ""}`} />
+              {micTesting ? "Listening (Speak Prompt)..." : "Test Microphone"}
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/50 p-3 text-xs">
+          <span className="text-slate-400">Speak Test Prompt:</span>
+          <select
+            value={expectedTestPhrase}
+            onChange={(e) => setExpectedTestPhrase(e.target.value)}
+            className="min-w-[260px] flex-1 rounded-lg border border-slate-700/80 bg-[#060a14] px-2.5 py-1.5 text-slate-100 focus:border-cyan-400 focus:outline-none"
           >
-            <Mic className={`h-3.5 w-3.5 ${micTesting ? "animate-pulse text-emerald-300" : ""}`} />
-            {micTesting ? "Listening (Speak Naturally)..." : "Test Microphone (Speak Naturally)"}
-          </button>
+            {TEST_SENTENCES.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
@@ -575,11 +689,24 @@ export function SettingsPage({
               </span>
             </div>
             <div className="mt-1 font-mono text-[11px] text-slate-400">
-              STT: {diagnostics?.stt_provider ?? "groq_whisper_turbo"}
-              {diagnostics?.stt_model ? ` (${diagnostics.stt_model})` : ""}
+              Engine: {diagnostics?.vad_engine ?? "silero_onnx"} (prob{" "}
+              {diagnostics?.vad_speech_prob?.toFixed(2) ?? "0.00"}) &bull; STT:{" "}
+              {diagnostics?.stt_model ?? "whisper-large-v3"}
+              {diagnostics?.stt_escalated ? " [escalated]" : ""}
               {diagnostics?.transcription_duration_ms != null
                 ? ` · ${diagnostics.transcription_duration_ms.toFixed(0)} ms`
                 : ""}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+              Clip:{" "}
+              <span
+                className={
+                  diagnostics?.clipping_detected ? "font-semibold text-rose-300" : "text-emerald-300"
+                }
+              >
+                {diagnostics?.clipping_detected ? "CLIPPING" : "Safe"}
+              </span>{" "}
+              &bull; Rejected: {diagnostics?.rejected_transcripts ?? 0}
             </div>
           </div>
         </div>
@@ -664,11 +791,15 @@ export function SettingsPage({
             </div>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-3">
-            <div className="text-slate-400">Recognition Errors</div>
+            <div className="text-slate-400">Rejection Reason &amp; Errors</div>
             <div className="mt-1 text-slate-200">
               {diagnostics?.recognition_error || diagnostics?.microphone_error ? (
                 <span className="text-rose-300">
                   {diagnostics.recognition_error ?? diagnostics.microphone_error}
+                </span>
+              ) : diagnostics?.last_rejection_reason ? (
+                <span className="text-amber-300">
+                  Gate filtered: {diagnostics.last_rejection_reason}
                 </span>
               ) : (
                 <span className="text-emerald-300">None</span>
@@ -677,6 +808,22 @@ export function SettingsPage({
           </div>
         </div>
 
+        {calibrationResult && (
+          <div className="mt-3 rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-emerald-200">
+                Calibration Complete ({calibrationResult.signal_quality ?? calibrationResult.status})
+              </span>
+              <span className="font-mono text-[11px] text-slate-300">
+                Ambient: {calibrationResult.ambient_rms?.toFixed(1) ?? "0"} &bull; Speech:{" "}
+                {calibrationResult.speech_rms?.toFixed(1) ?? "0"} RMS &bull; SNR:{" "}
+                {calibrationResult.estimated_snr_db?.toFixed(1) ?? "0"} dB &bull; VAD Gate:{" "}
+                {calibrationResult.recommended_threshold?.toFixed(0) ?? "0"}
+              </span>
+            </div>
+          </div>
+        )}
+
         {micTestResult && (
           <div className="mt-3 rounded-xl border border-cyan-500/30 bg-cyan-950/25 p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -684,15 +831,35 @@ export function SettingsPage({
                 Microphone Test Result ({micTestResult.status})
               </span>
               <span className="font-mono text-[11px] text-slate-300">
-                Provider: {micTestResult.provider || "none"} &bull; {micTestResult.duration_ms.toFixed(0)} ms &bull; Peak {micTestResult.peak_rms.toFixed(0)} / Avg {micTestResult.avg_rms.toFixed(1)} RMS
+                Model: {micTestResult.stt_model || micTestResult.provider || "none"}
+                {micTestResult.escalated ? " [escalated]" : ""} &bull;{" "}
+                {micTestResult.duration_ms.toFixed(0)} ms &bull; Peak{" "}
+                {micTestResult.peak_rms.toFixed(0)} / Avg {micTestResult.avg_rms.toFixed(1)} RMS
               </span>
             </div>
-            <div className="mt-1.5 text-slate-100">
+            {micTestResult.expected_text && (
+              <div className="mt-1.5 text-slate-300">
+                Expected: &ldquo;{micTestResult.expected_text}&rdquo;
+                {micTestResult.wer != null && (
+                  <span className="ml-2 font-mono text-[11px] text-emerald-300">
+                    (Accuracy: {Math.max(0, Math.round((1 - micTestResult.wer) * 100))}%, WER{" "}
+                    {(micTestResult.wer * 100).toFixed(1)}%
+                    {micTestResult.cer != null
+                      ? `, CER ${(micTestResult.cer * 100).toFixed(1)}%`
+                      : ""}
+                    )
+                  </span>
+                )}
+              </div>
+            )}
+            <div className="mt-1 text-slate-100">
               {micTestResult.transcript ? (
                 <span>Recognized: &ldquo;{micTestResult.transcript}&rdquo;</span>
               ) : (
                 <span className="text-amber-200">
-                  {micTestResult.error ?? "No clear speech was detected during the test window."}
+                  {micTestResult.gate_reason
+                    ? `Rejected by transcript gate (${micTestResult.gate_reason}). Raw: "${micTestResult.raw_transcript ?? ""}"`
+                    : (micTestResult.error ?? "No clear speech was detected during the test window.")}
                 </span>
               )}
             </div>

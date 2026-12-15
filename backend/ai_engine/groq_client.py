@@ -6,10 +6,12 @@ from typing import Any
 
 from groq import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     APITimeoutError,
     AsyncGroq,
     AuthenticationError,
+    BadRequestError,
     NotFoundError,
     RateLimitError,
 )
@@ -17,6 +19,40 @@ from groq import (
 from core.errors import JarvisError
 
 logger = logging.getLogger("jarvis.ai.groq")
+
+
+_NO_TOOLS_GUARD = (
+    "Do not emit function calls or tool-call syntax. "
+    "Answer directly in natural plain text."
+)
+
+
+def _is_tool_or_format_error(exc: Exception) -> bool:
+    """Return True when Groq rejects an unexpected Harmony tool-call or JSON-mode response."""
+    msg = str(exc).lower()
+    if any(
+        needle in msg
+        for needle in (
+            "tool choice is none",
+            "called a tool",
+            "tool_use_failed",
+            "json_validate_failed",
+        )
+    ):
+        return True
+    return isinstance(exc, BadRequestError) and "tool" in msg
+
+
+def _with_no_tools_instruction(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Return a copy of messages reinforced against spurious tool calls."""
+    if not messages:
+        return [{"role": "system", "content": _NO_TOOLS_GUARD}]
+    updated = [dict(m) for m in messages]
+    if updated[0].get("role") == "system":
+        updated[0]["content"] = f"{updated[0].get('content', '')}\n\n{_NO_TOOLS_GUARD}".strip()
+    else:
+        updated.insert(0, {"role": "system", "content": _NO_TOOLS_GUARD})
+    return updated
 
 
 class AIServiceError(JarvisError):
@@ -229,7 +265,7 @@ class GroqClient:
         *,
         model: str | None = None,
         temperature: float = 0.4,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
         json_mode: bool = False,
     ) -> tuple[str, str]:
         """Execute a Groq chat completion and return `(reply_text, model_used)`."""
@@ -266,6 +302,39 @@ class GroqClient:
                 AIServiceError(f"Model '{target_model}' not found", error_code="model_unavailable")
             ) from None
         except Exception as exc:  # noqa: BLE001
+            if _is_tool_or_format_error(exc):
+                logger.warning(
+                    "Groq %s raised tool/format mismatch (%s); recovering via fallback",
+                    target_model,
+                    exc,
+                )
+                retry_model = (
+                    self._fallback_model
+                    if (self._fallback_model and target_model != self._fallback_model)
+                    else target_model
+                )
+                retry_kwargs: dict[str, Any] = {
+                    "model": retry_model,
+                    "messages": _with_no_tools_instruction(messages),
+                    "temperature": min(temperature, 0.3),
+                    "max_tokens": max_tokens,
+                }
+                if json_mode and "json_validate_failed" not in str(exc).lower():
+                    retry_kwargs["response_format"] = {"type": "json_object"}
+                try:
+                    response = await client.chat.completions.create(**retry_kwargs)
+                    content = response.choices[0].message.content or ""
+                    return content.strip(), retry_model
+                except Exception as retry_exc:  # noqa: BLE001
+                    if "response_format" in retry_kwargs:
+                        retry_kwargs.pop("response_format", None)
+                        try:
+                            response = await client.chat.completions.create(**retry_kwargs)
+                            content = response.choices[0].message.content or ""
+                            return content.strip(), retry_model
+                        except Exception as second_exc:  # noqa: BLE001
+                            raise self._translate_exception(second_exc) from second_exc
+                    raise self._translate_exception(retry_exc) from retry_exc
             raise self._translate_exception(exc) from exc
 
     async def stream_chat_completion(
@@ -274,7 +343,7 @@ class GroqClient:
         *,
         model: str | None = None,
         temperature: float = 0.4,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
     ):
         """Yield `(delta_text, model_used)` chunks from Groq streaming completions."""
         client = self._get_client()
@@ -287,8 +356,8 @@ class GroqClient:
             "stream": True,
         }
 
-        async def _consume(use_model: str):
-            req_kwargs = {**kwargs, "model": use_model}
+        async def _consume(use_model: str, use_messages: list[dict[str, str]]):
+            req_kwargs = {**kwargs, "model": use_model, "messages": use_messages}
             stream = await client.chat.completions.create(**req_kwargs)
             async for chunk in stream:
                 choices = getattr(chunk, "choices", None) or []
@@ -298,8 +367,10 @@ class GroqClient:
                 if delta:
                     yield delta, use_model
 
+        yielded_any = False
         try:
-            async for pair in _consume(target_model):
+            async for pair in _consume(target_model, messages):
+                yielded_any = True
                 yield pair
         except NotFoundError:
             if target_model != self._fallback_model and self._fallback_model:
@@ -309,7 +380,7 @@ class GroqClient:
                     self._fallback_model,
                 )
                 try:
-                    async for pair in _consume(self._fallback_model):
+                    async for pair in _consume(self._fallback_model, messages):
                         yield pair
                     return
                 except Exception as fallback_exc:  # noqa: BLE001
@@ -318,6 +389,38 @@ class GroqClient:
                 AIServiceError(f"Model '{target_model}' not found", error_code="model_unavailable")
             ) from None
         except Exception as exc:  # noqa: BLE001
+            if _is_tool_or_format_error(exc):
+                logger.warning(
+                    "Streaming %s hit tool-choice mismatch (%s); recovering cleanly",
+                    target_model,
+                    exc,
+                )
+                if not yielded_any:
+                    retry_model = (
+                        self._fallback_model
+                        if (self._fallback_model and target_model != self._fallback_model)
+                        else target_model
+                    )
+                    guarded_msgs = _with_no_tools_instruction(messages)
+                    try:
+                        async for pair in _consume(retry_model, guarded_msgs):
+                            yielded_any = True
+                            yield pair
+                        return
+                    except Exception:
+                        if not yielded_any:
+                            text, used = await self.chat_completion(
+                                guarded_msgs,
+                                model=retry_model,
+                                temperature=min(temperature, 0.3),
+                                max_tokens=max_tokens,
+                            )
+                            if text:
+                                yield text, used
+                                return
+                else:
+                    # Partial content already streamed cleanly before trailing tool token
+                    return
             raise self._translate_exception(exc) from exc
 
     def _translate_exception(self, exc: Exception) -> AIServiceError:
@@ -351,6 +454,12 @@ class GroqClient:
                 f"Groq API returned status {exc.status_code}: {exc.message}",
                 error_code="api_error",
                 retryable=exc.status_code >= 500,
+            )
+        if isinstance(exc, APIError):
+            return AIServiceError(
+                f"Groq stream error: {exc}",
+                error_code="api_error",
+                retryable=True,
             )
         return AIServiceError(
             f"Unexpected AI client error: {exc}",

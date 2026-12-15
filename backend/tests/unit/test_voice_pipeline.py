@@ -86,7 +86,8 @@ def test_stt_handles_unknown_speech_and_network_errors() -> None:
     stt._groq_client.audio.transcriptions.create.return_value = MagicMock(text="Open YouTube")
     res_wh = stt.transcribe_pcm(soft_speech, 16000)
     assert res_wh.status == "ok"
-    assert res_wh.provider == "groq_whisper_turbo"
+    assert res_wh.provider == "groq_whisper_v3"
+    assert res_wh.model == "whisper-large-v3"
     assert res_wh.text == "Open YouTube"
 
     stt._groq_client.audio.transcriptions.create.side_effect = RuntimeError("timeout")
@@ -485,5 +486,34 @@ def test_sinc_resample_snr_english_guard_and_diagnostic_audio(tmp_path: Path) ->
     assert vm.get_diagnostic_audio() is not None
     assert vm.clear_diagnostic_audio()["cleared"] is True
     assert vm.get_diagnostic_audio() is None
+
+
+def test_complete_spoken_explanation_and_numbered_list_preservation() -> None:
+    from ai_engine.response_generator import ResponseGenerator
+    from ai_engine.tool_registry import ToolOutput
+    from voice.text_to_speech import coalesce_speech_chunks
+
+    long_explanation = (
+        "## Artificial Intelligence Overview\n"
+        "1. **Machine learning** allows computers to learn patterns from historical data.\n"
+        "2. **Neural networks** model complex relationships across layers.\n"
+        + "This detailed explanation includes numerous practical real-world examples. " * 14
+    )
+    chunks = coalesce_speech_chunks(split_into_speech_chunks(long_explanation))
+    joined = " ".join(chunks)
+    # Numbered lists are kept attached to their steps instead of splitting into bare "1."
+    assert "1: Machine learning" in joined
+    assert "2: Neural networks" in joined
+    # Zero silent cutoff on long multi-paragraph explanations
+    assert len(joined) > 950
+
+    gen = ResponseGenerator()
+    spoken = gen.to_spoken_summary(
+        "image_analyze",
+        ToolOutput(success=True, message=long_explanation, data={}),
+    )
+    assert len(spoken) > 950
+    assert spoken.endswith("examples.")
+
 
 

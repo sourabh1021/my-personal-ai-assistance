@@ -14,6 +14,7 @@ const STATE_CLIP_MAP: Record<AssistantState, string[]> = {
   idle: ["Idle", "Standing"],
   listening: ["Standing", "Idle"],
   processing: ["Idle", "Standing"],
+  thinking: ["Idle", "Standing"],
   speaking: ["Idle", "Yes", "Standing"],
   interrupted: ["Standing", "Idle"],
   executing_action: ["Standing", "Walking", "Idle"],
@@ -263,11 +264,11 @@ export class AvatarAnimationController {
             1.8
           );
           this.transitionStatus = `blending:${this.activeGesture}`;
-        } else if (state === "processing") {
+        } else if (state === "processing" || state === "thinking") {
           this.previewOverride = false;
           // Thinking must NEVER lift hands/arms — head tilt and neutral idle posture only
           const nextThink = this.gesturePlanner.pickThinkingVariant(
-            this.thinkingRequested || this.currentCue === "explanation",
+            state === "thinking" || this.thinkingRequested || this.currentCue === "explanation",
             this.thinkStep
           );
           this.thinkStep += 1;
@@ -281,7 +282,7 @@ export class AvatarAnimationController {
           this.transitionStatus = `blending:${nextListen}`;
         } else if (state === "idle" && !this.startupActive) {
           this.previewOverride = false;
-          if (this.lastState === "processing") {
+          if (this.lastState === "processing" || this.lastState === "thinking") {
             this.triggerGesture("thinking_transition", 0.5);
             this.transitionStatus = "returning_neutral";
           } else {
@@ -481,8 +482,11 @@ export class AvatarAnimationController {
         const nextListen = this.gesturePlanner.pickListeningVariant(this.listenStep);
         this.listenStep += 1;
         this.triggerGesture(nextListen, 2.8);
-      } else if (state === "processing") {
-        const nextThink = this.gesturePlanner.pickThinkingVariant(false, this.thinkStep);
+      } else if (state === "processing" || state === "thinking") {
+        const nextThink = this.gesturePlanner.pickThinkingVariant(
+          state === "thinking",
+          this.thinkStep
+        );
         this.thinkStep += 1;
         this.triggerGesture(nextThink, 2.6);
       } else if (this.activeGesture !== "none") {

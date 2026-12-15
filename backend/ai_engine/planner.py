@@ -118,9 +118,12 @@ class ActionPlanner:
                 response_hint="No direct tool mapped; answer conversationally.",
             )
 
+        action_args = dict(intent_result.parameters)
+        if tool_name == "youtube_play":
+            action_args.pop("any_song", None)
         action = PlannedAction(
             tool_name=tool_name,
-            arguments=dict(intent_result.parameters),
+            arguments=action_args,
             summary=f"Execute {tool_name} for intent {intent_result.intent.value}",
         )
         return self.validate_plan(

@@ -2,6 +2,7 @@ export type AssistantState =
   | "idle"
   | "listening"
   | "processing"
+  | "thinking"
   | "speaking"
   | "interrupted"
   | "executing_action"
@@ -47,6 +48,7 @@ export interface VoiceStatus {
   voice_mode: "off" | "wake_word" | "continuous";
   microphone_ready: boolean;
   microphone_error: string | null;
+  microphone_name?: string;
   device_index: number | null;
   wake_word: string;
   wake_word_ready: boolean;
@@ -74,6 +76,7 @@ export interface VoiceStatus {
   tts_output_device_name?: string;
   audio_output_ready?: boolean;
   startup_phase?: string;
+  auto_startup_greeting?: boolean;
 }
 
 export interface StartupMilestone {
@@ -89,6 +92,21 @@ export interface StartupStatus {
   missing: string[];
 }
 
+export interface MicCalibrationResult {
+  status: string;
+  mic_name?: string;
+  ambient_rms?: number;
+  speech_rms?: number;
+  speech_peak?: number;
+  estimated_snr_db?: number;
+  clipping_percent?: number;
+  clipping_detected?: boolean;
+  recommended_threshold?: number;
+  recommended_sensitivity?: number;
+  signal_quality?: string;
+  error?: string;
+}
+
 export interface VoiceDiagnostics {
   selected_mic_name: string;
   device_index: number | null;
@@ -102,9 +120,23 @@ export interface VoiceDiagnostics {
   speech_threshold: number;
   vad_listening: boolean;
   recording: boolean;
+  vad_engine?: string;
+  vad_speech_prob?: number;
+  vad_threshold?: number;
+  pre_roll_ms?: number;
+  post_roll_ms?: number;
+  silence_timeout_short_ms?: number;
+  silence_timeout_long_ms?: number;
+  clipping_detected?: boolean;
+  rejected_transcripts?: number;
+  last_rejection_reason?: string | null;
+  calibration?: MicCalibrationResult | null;
   last_transcript: string;
   stt_provider: string;
   stt_model?: string;
+  stt_escalated?: boolean;
+  stt_confidence_logprob?: number | null;
+  stt_no_speech_prob?: number | null;
   transcription_duration_ms: number | null;
   recognition_error: string | null;
   microphone_error: string | null;
@@ -129,8 +161,16 @@ export interface VoiceDiagnostics {
 export interface MicTestResult {
   status: string;
   transcript: string;
+  raw_transcript?: string;
+  expected_text?: string | null;
+  wer?: number | null;
+  cer?: number | null;
   provider: string;
   stt_model?: string;
+  escalated?: boolean;
+  avg_logprob?: number | null;
+  no_speech_prob?: number | null;
+  gate_reason?: string | null;
   duration_ms: number;
   peak_rms: number;
   avg_rms: number;
@@ -297,6 +337,11 @@ export interface PublicSettings {
   conversation_timeout: number;
   tts_rate: number;
   tts_volume: number;
+  auto_startup_greeting?: boolean;
+  stt_primary_model?: string;
+  stt_secondary_model?: string;
+  custom_vocabulary?: string[];
+  default_vocabulary?: string[];
 }
 
 export interface VerifyAiResponse {
@@ -324,6 +369,7 @@ export interface BackendLifecycleStatus {
 
 export interface JarvisDesktopBridge {
   platform: string;
+  appLaunchId?: string;
   minimizeWindow: () => Promise<void>;
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;

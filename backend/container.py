@@ -191,6 +191,15 @@ async def build_container(
         permissions=permissions,
     )
 
+    persisted_auto_greeting = await database.get_user_setting(
+        "auto_startup_greeting", settings.auto_startup_greeting
+    )
+    persisted_vocab = await database.get_user_setting("custom_vocabulary", [])
+    env_vocab = [
+        v.strip() for v in settings.stt_custom_vocabulary_raw.split(",") if v.strip()
+    ]
+    merged_vocab = list(dict.fromkeys([*(persisted_vocab or []), *env_vocab]))
+
     voice_manager = voice_manager_override or VoiceManager(
         event_bus=event_bus,
         state_machine=state_machine,
@@ -206,7 +215,27 @@ async def build_container(
         tts_output_device_index=settings.tts_output_device_index,
         enable_f5_tts=settings.env != "test",
         groq_api_key="" if settings.env == "test" else settings.groq_api_key,
+        stt_primary_model=settings.stt_primary_model,
+        stt_secondary_model=settings.stt_secondary_model,
+        stt_language=settings.stt_language,
+        vad_model_path=settings.vad_model_path,
+        vad_threshold=settings.vad_threshold,
+        vad_pre_roll_ms=settings.vad_pre_roll_ms,
+        vad_post_roll_ms=settings.vad_post_roll_ms,
+        vad_min_speech_ms=settings.vad_min_speech_ms,
+        vad_short_silence_ms=settings.vad_short_silence_ms,
+        vad_long_silence_ms=settings.vad_long_silence_ms,
+        auto_startup_greeting=bool(persisted_auto_greeting),
+        auto_listen_after_greeting=(settings.env != "test"),
+        custom_vocabulary=merged_vocab,
     )
+    import os
+
+    launch_id = os.environ.get("JARVIS_APP_LAUNCH_ID", "").strip()
+    if launch_id:
+        last_greeted = await database.get_user_setting("last_greeted_launch_id", "")
+        if last_greeted == launch_id:
+            voice_manager.mark_session_greeted(launch_id)
 
     async def handle_voice_command(transcript: str) -> str:
         turn = await conversation_engine.process_user_message(

@@ -7,6 +7,8 @@ from fastapi import APIRouter, Response
 from pydantic import BaseModel, Field
 
 from api.deps import ContainerDep
+from voice.speech_to_text import list_input_devices
+from voice.startup_lifecycle import build_startup_greeting_text
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
@@ -28,26 +30,27 @@ class VoiceConfigRequest(BaseModel):
 
 
 class MicTestRequest(BaseModel):
-    duration_seconds: float = Field(default=4.5, ge=1.5, le=8.0)
+    duration_seconds: float = Field(default=4.5, ge=1.5, le=10.0)
+    expected_text: str = Field(default="", max_length=1000)
+
+
+class MicCalibrationRequest(BaseModel):
+    ambient_seconds: float = Field(default=1.5, ge=0.5, le=4.0)
+    speech_seconds: float = Field(default=3.0, ge=1.0, le=6.0)
 
 
 class SpeakTestRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=1000)
+    text: str = Field(min_length=1, max_length=12000)
     kind: Literal["response", "startup_greeting", "system"] = "response"
     speech_id: str | None = None
 
 
 class StartupGreetingRequest(BaseModel):
-    text: str = Field(
-        default=(
-            "Hello! My name is JARVIS. I'm your personal AI assistant. "
-            "It's great to meet you. How can I help you today?"
-        ),
-        min_length=1,
-        max_length=1000,
-    )
+    text: str = Field(default="", max_length=2000)
     frontend_ready: bool = True
     avatar_ready: bool = True
+    session_id: str | None = Field(default=None, max_length=128)
+    auto_listen_after: bool | None = None
 
 
 @router.get("/status")
@@ -85,7 +88,27 @@ async def run_microphone_test(
 ) -> dict[str, object]:
     """Capture a standalone spoken sample and verify STT without sending it to AI chat."""
     duration = body.duration_seconds if body is not None else 4.5
+    expected = body.expected_text.strip() if body is not None and body.expected_text else ""
+    if expected:
+        return await asyncio.to_thread(
+            container.voice_manager.run_mic_test, duration, expected_text=expected
+        )
     return await asyncio.to_thread(container.voice_manager.run_mic_test, duration)
+
+
+@router.post("/calibrate")
+async def calibrate_microphone(
+    container: ContainerDep,
+    body: MicCalibrationRequest | None = None,
+) -> dict[str, object]:
+    """Run two-stage ambient noise + normal speech calibration and tune VAD safely."""
+    amb = body.ambient_seconds if body is not None else 1.5
+    sp = body.speech_seconds if body is not None else 3.0
+    return await asyncio.to_thread(
+        container.voice_manager.calibrate_microphone,
+        ambient_seconds=amb,
+        speech_seconds=sp,
+    )
 
 
 @router.get("/diagnostic-audio")
@@ -156,13 +179,48 @@ async def trigger_startup_greeting(
     body: StartupGreetingRequest,
     container: ContainerDep,
 ) -> dict[str, object]:
-    """Idempotently trigger the one-time startup introduction per backend session."""
+    """Idempotently trigger the one-time startup introduction per app launch."""
     container.voice_manager.bind_loop(asyncio.get_running_loop())
-    return container.voice_manager.trigger_startup_greeting_once(
-        body.text,
+    sid = body.session_id.strip() if body.session_id else None
+    if sid:
+        last_greeted = await container.database.get_user_setting("last_greeted_launch_id", "")
+        if last_greeted == sid:
+            container.voice_manager.mark_session_greeted(sid)
+            return {
+                "started": False,
+                "already_triggered": True,
+                "waiting_for_provider": False,
+                "speech_id": None,
+                "status": container.voice_manager.status(),
+                "startup_status": container.voice_manager.startup_status(),
+            }
+
+    greeting_text = body.text.strip()
+    if not greeting_text:
+        st = container.voice_manager.status()
+        ver = container.groq_client.last_verification
+        ai_ok = bool(
+            container.groq_client.is_configured
+            and (ver.connected if ver is not None else True)
+        )
+        greeting_text = build_startup_greeting_text(
+            groq_configured=container.groq_client.is_configured,
+            ai_connected=ai_ok,
+            audio_output_ready=bool(st.get("audio_output_ready", st.get("tts_ready"))),
+            tts_provider=str(st.get("tts_provider", "f5_tts")),
+            mic_available=len(list_input_devices()) > 0,
+        )
+
+    res = container.voice_manager.trigger_startup_greeting_once(
+        greeting_text,
         frontend_ready=body.frontend_ready,
         avatar_ready=body.avatar_ready,
+        session_id=sid,
+        auto_listen_after=body.auto_listen_after,
     )
+    if sid and res.get("started"):
+        await container.database.set_user_setting("last_greeted_launch_id", sid)
+    return res
 
 
 @router.patch("/config")

@@ -309,12 +309,14 @@ class IntentRecognizer:
             r"^(?:previous|previous song|previous video|previous track|go back)$": "previous",
             r"^(?:stop (?:the |my )?(?:music|playback|playing|video|song)|stop it)$": "stop",
             (
-                r"^(?:volume up|increase (?:the )?volume|turn (?:the )?volume up|"
-                r"turn it up|louder)$"
+                r"^(?:volume up|increase (?:the )?volume(?:\s+(?:a little|a bit|slightly|up))?|"
+                r"turn (?:the )?volume up|turn it up|louder)$"
             ): "volume_up",
             (
-                r"^(?:volume down|decrease (?:the )?volume|turn (?:the )?volume down|"
-                r"lower (?:the )?volume|turn it down|quieter)$"
+                r"^(?:volume down|decrease (?:the )?volume(?:\s+(?:a little|a bit|slightly|down))?|"
+                r"turn (?:the )?volume down|"
+                r"lower (?:the )?volume(?:\s+(?:a little|a bit|slightly))?|"
+                r"turn it down|quieter)$"
             ): "volume_down",
             r"^(?:mute|mute audio|mute (?:the )?volume|mute sound)$": "mute",
             r"^(?:unmute|unmute audio|unmute (?:the )?volume|unmute sound)$": "unmute",
@@ -341,6 +343,20 @@ class IntentRecognizer:
                 parameters={"query": m.group(1).strip()},
                 source="rule",
                 reasoning="YouTube search request",
+            )
+
+        if m := re.match(
+            r"^(?:(?:i want to |i'd like to |please )?watch|put on|play)\s+(.+?)\s+on youtube$",
+            cmd_clean,
+            re.IGNORECASE,
+        ):
+            raw_q = re.sub(r"^(?:some|a|an)\s+", "", m.group(1).strip(), flags=re.IGNORECASE)
+            return IntentResult(
+                intent=IntentType.YOUTUBE_PLAY,
+                confidence=0.95,
+                parameters={"query": raw_q or m.group(1).strip()},
+                source="rule",
+                reasoning="YouTube watch/play request",
             )
 
         if m := re.match(r"^play\s+(.+?)(?:\s+on youtube)?$", cmd_clean, re.IGNORECASE):
@@ -401,10 +417,11 @@ class IntentRecognizer:
                     reasoning="AI platform query request",
                 )
 
-        # 6. Google / Web search
+        # 6. Google / Web search (handles natural "Open Google search for ..." too)
         if m := re.match(
-            r"^(?:search(?: on)? google for|google search|google)\s+(.+)$",
-            norm_trimmed,
+            r"^(?:(?:open|launch|start|go to|run)\s+google(?:\s+search)?\s+for|"
+            r"search(?:\s+on)?\s+google\s+for|google\s+search(?:\s+for)?|google\s+for|google)\s+(.+)$",
+            cmd_clean,
             re.IGNORECASE,
         ):
             return IntentResult(
@@ -413,6 +430,27 @@ class IntentRecognizer:
                 parameters={"query": m.group(1).strip()},
                 source="rule",
                 reasoning="Web search on Google",
+            )
+
+        if (
+            not re.search(
+                r"\b(?:file|files|folder|folders|document|documents|pdf|resume|drive|disk)\b",
+                cmd_lower,
+            )
+            and (
+                m := re.match(
+                    r"^search\s+(?:(?:the\s+)?web\s+|online\s+)?for\s+(.+)$",
+                    cmd_clean,
+                    re.IGNORECASE,
+                )
+            )
+        ):
+            return IntentResult(
+                intent=IntentType.SEARCH_WEB,
+                confidence=0.92,
+                parameters={"query": m.group(1).strip()},
+                source="rule",
+                reasoning="General web search request",
             )
 
         # 6.5 Session visual memory commands (checked before platform search / file search)
@@ -605,6 +643,27 @@ class IntentRecognizer:
             target_orig = m.group(1).strip()
             target_clean = re.sub(r"^(?:my|the)\s+", "", target_orig, flags=re.IGNORECASE).strip()
             target_lower = target_clean.lower()
+
+            if m_doc := re.match(
+                r"^(?:recent\s+)?([a-z0-9]{2,6})\s+(?:document|file)s?$",
+                target_lower,
+            ):
+                return IntentResult(
+                    intent=IntentType.FILE_SEARCH,
+                    confidence=0.92,
+                    parameters={"query": "", "extension": m_doc.group(1)},
+                    source="rule",
+                    reasoning="File search by requested document extension",
+                )
+
+            if target_lower in {"project folder", "my project folder", "project directory"}:
+                return IntentResult(
+                    intent=IntentType.FILE_SEARCH,
+                    confidence=0.92,
+                    parameters={"query": "project"},
+                    source="rule",
+                    reasoning="Project folder search command",
+                )
 
             if target_lower in KNOWN_FOLDER_ALIASES:
                 return IntentResult(

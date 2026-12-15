@@ -8,6 +8,7 @@ export interface BackendLifecycleStatus {
 
 const jarvisDesktopApi = {
   platform: process.platform,
+  appLaunchId: String(ipcRenderer.sendSync("app:launch-id") || ""),
   minimizeWindow: (): Promise<void> => ipcRenderer.invoke("window:minimize"),
   toggleMaximizeWindow: (): Promise<boolean> => ipcRenderer.invoke("window:toggleMaximize"),
   closeWindow: (): Promise<void> => ipcRenderer.invoke("window:close"),

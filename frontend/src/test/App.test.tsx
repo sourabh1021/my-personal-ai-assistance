@@ -5,16 +5,18 @@ import { AutomationPage } from "../pages/AutomationPage";
 import { ConversationsPage } from "../pages/ConversationsPage";
 import { FileManagerPage } from "../pages/FileManagerPage";
 import { MemoryPage } from "../pages/MemoryPage";
+import { SettingsPage } from "../pages/SettingsPage";
 import { VisionPage } from "../pages/VisionPage";
 import { App } from "../App";
 import type { VisualContextItem } from "../types/jarvis";
 
 describe("JarvisAvatar", () => {
-  it("renders all 7 backend-driven state labels accurately", () => {
+  it("renders all backend-driven state labels accurately", () => {
     const states = [
       ["idle", "Standby"],
       ["listening", "Listening"],
       ["processing", "Processing"],
+      ["thinking", "Thinking"],
       ["speaking", "Speaking"],
       ["interrupted", "Interrupted"],
       ["executing_action", "Executing Action"],
@@ -1356,5 +1358,113 @@ describe("ConversationsPage and MemoryPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow Once & Run/i }));
     await waitFor(() => expect(confirmedCalls).toEqual([true]));
+  });
+
+  it("renders Automatic Startup Greeting toggle and Custom Vocabulary input in SettingsPage and persists updates", async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/api/voice/devices")) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ microphones: [], outputs: [], voices: [] }),
+          });
+        }
+        if (url.includes("/api/voice/diagnostics")) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        if (url.includes("/api/settings") && init?.method === "PATCH") {
+          patchBodies.push(JSON.parse(String(init.body ?? "{}")));
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        if (url.includes("/api/voice/config") && init?.method === "POST") {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                active: false,
+                voice_mode: "off",
+                microphone_ready: true,
+                tts_ready: true,
+                tts_provider_status: "f5_tts",
+                last_transcript: "",
+              }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(
+      <SettingsPage
+        backendConnected={true}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onVoiceUpdated={vi.fn()}
+        settings={{
+          app_name: "JARVIS AI 3.0",
+          env: "test",
+          ai_provider: "groq",
+          groq_configured: true,
+          groq_key_masked: "gsk_***",
+          groq_model: "openai/gpt-oss-120b",
+          groq_fallback_model: "openai/gpt-oss-20b",
+          active_model: "openai/gpt-oss-120b",
+          preferred_model_available: true,
+          vision_model: "meta-llama/llama-4-scout-17b-16e-instruct",
+          wake_word: "jarvis",
+          conversation_timeout: 8,
+          tts_rate: 145,
+          tts_volume: 1.0,
+          auto_startup_greeting: true,
+          stt_primary_model: "whisper-large-v3",
+          stt_secondary_model: "whisper-large-v3-turbo",
+          custom_vocabulary: ["RNSIT", "Bengaluru"],
+          default_vocabulary: ["JARVIS", "RNSIT", "Bengaluru"],
+        }}
+        voiceStatus={{
+          active: false,
+          voice_mode: "off",
+          microphone_ready: true,
+          microphone_error: null,
+          device_index: null,
+          wake_word: "jarvis",
+          wake_word_ready: true,
+          wake_word_error: null,
+          tts_ready: true,
+          tts_error: null,
+          is_speaking: false,
+          sensitivity: 0.5,
+          conversation_timeout: 8,
+          ambient_rms: 45,
+          speech_threshold: 250,
+          last_transcript: "",
+          last_error: null,
+          tts_rate: 145,
+          tts_volume: 1.0,
+          tts_voice: "JARVIS_SHAAN",
+          tts_provider_preferred: "f5_tts",
+          tts_provider_status: "connected",
+          auto_startup_greeting: true,
+        }}
+      />
+    );
+
+    const toggle = screen.getByRole("checkbox", { name: /Automatic Startup Greeting/i });
+    expect(toggle).toBeChecked();
+
+    const vocabInput = screen.getByPlaceholderText(/RNSIT, Sourabh, Saiyaara/i);
+    expect(vocabInput).toHaveValue("RNSIT, Bengaluru");
+
+    fireEvent.click(toggle);
+    fireEvent.change(vocabInput, { target: { value: "RNSIT, Karnataka, FastAPI" } });
+    fireEvent.click(screen.getByRole("button", { name: /Apply Voice Settings/i }));
+
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toEqual({
+      auto_startup_greeting: false,
+      custom_vocabulary: ["RNSIT", "Karnataka", "FastAPI"],
+    });
   });
 });

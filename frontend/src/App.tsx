@@ -75,11 +75,24 @@ const PHASE_MAP: Record<
   },
 };
 
-const STARTUP_INTRO_DIALOGUE =
-  "Hello! My name is JARVIS. I'm your personal AI assistant. It's great to meet you. How can I help you today?";
-
-// Module-level session guard so tab navigation never replays the startup introduction
+// Module-level session guard + persisted app launch ID so reload/reconnect/restart never double-greets
 let startupIntroTriggeredThisSession = false;
+
+function getSessionLaunchId(): string {
+  const desktopId = window.jarvisDesktop?.appLaunchId?.trim();
+  if (desktopId) return desktopId;
+  try {
+    const key = "jarvis_app_launch_id";
+    let existing = window.sessionStorage.getItem(key);
+    if (!existing) {
+      existing = `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      window.sessionStorage.setItem(key, existing);
+    }
+    return existing;
+  } catch {
+    return "";
+  }
+}
 
 export function App() {
   const [activePage, setActivePage] = useState<NavPageId>("home");
@@ -310,14 +323,12 @@ export function App() {
         !res.speech_id &&
         (res.spoken_text || res.assistant_message?.content)
       ) {
-        const rawSpeech = res.spoken_text || res.assistant_message.content;
-        const spokenText =
-          rawSpeech.length > 950
-            ? `${rawSpeech.slice(0, 940).trimEnd()}...`
-            : rawSpeech;
-        void speakSample(spokenText, "response").catch(() => {
-          // Keep UI smooth if TTS endpoint declines or is busy
-        });
+        const spokenText = (res.spoken_text || res.assistant_message.content).trim();
+        if (spokenText) {
+          void speakSample(spokenText, "response").catch(() => {
+            // Keep UI smooth if TTS endpoint declines or is busy
+          });
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to send command");
@@ -341,12 +352,10 @@ export function App() {
         true
       );
       if (shouldStreamSpeak && !res.speech_id && (res.spoken_text || res.assistant_message?.content)) {
-        const rawSpeech = res.spoken_text || res.assistant_message.content;
-        const spokenText =
-          rawSpeech.length > 950
-            ? `${rawSpeech.slice(0, 940).trimEnd()}...`
-            : rawSpeech;
-        void speakSample(spokenText, "response").catch(() => {});
+        const spokenText = (res.spoken_text || res.assistant_message.content).trim();
+        if (spokenText) {
+          void speakSample(spokenText, "response").catch(() => {});
+        }
       }
       setVisionPermissionPrompt(null);
     } catch (err) {
@@ -456,6 +465,7 @@ export function App() {
       !backendHttpReady ||
       !effectiveAvatarReady ||
       (assistantState !== "idle" && assistantState !== "offline") ||
+      settings?.auto_startup_greeting === false ||
       !voiceStatus ||
       !voiceStatus.tts_ready ||
       voiceStatus.tts_provider_status === "loading" ||
@@ -468,11 +478,13 @@ export function App() {
     startupIntroTriggeredThisSession = true;
     const wantAudio = Boolean(autoSpeak && voiceStatus.tts_ready);
     setStartupSpeechAwaitingAudio(wantAudio);
-    setStartupGreetingId((id) => id + 1);
     if (wantAudio) {
-      void triggerStartupGreeting(STARTUP_INTRO_DIALOGUE, {
+      const sessionId = getSessionLaunchId();
+      void triggerStartupGreeting(undefined, {
         frontend_ready: true,
         avatar_ready: avatarReady || avatarMode === "2d",
+        session_id: sessionId || undefined,
+        auto_listen_after: true,
       })
         .then((res) => {
           setVoiceStatus(res.status);
@@ -481,12 +493,14 @@ export function App() {
             setStartupSpeechAwaitingAudio(false);
             return;
           }
-          if (!res.started && !res.already_triggered) {
-            startupIntroTriggeredThisSession = false;
-            setStartupSpeechAwaitingAudio(false);
-          } else if (!res.started) {
-            setStartupSpeechAwaitingAudio(false);
+          if (res.started) {
+            setStartupGreetingId((id) => id + 1);
+            return;
           }
+          if (!res.already_triggered) {
+            startupIntroTriggeredThisSession = false;
+          }
+          setStartupSpeechAwaitingAudio(false);
         })
         .catch(() => {
           // Allow clean retry on transient failure instead of silently stalling startup greeting
@@ -502,6 +516,7 @@ export function App() {
     backendHttpReady,
     effectiveAvatarReady,
     sending,
+    settings?.auto_startup_greeting,
     voiceStatus,
   ]);
   const voiceModeLabel =
@@ -556,12 +571,29 @@ export function App() {
                 ) : (
                   <MicOff className="h-3.5 w-3.5 text-slate-400" />
                 )}
-                Mic: {voiceStatus?.microphone_ready ? "Active" : "Standby"}
+                Mic:{" "}
+                {voiceStatus?.microphone_ready
+                  ? voiceStatus.microphone_name
+                    ? `Connected (${voiceStatus.microphone_name})`
+                    : "Connected"
+                  : voiceStatus?.microphone_error
+                    ? "Disconnected"
+                    : "Standby"}
               </span>
               <span className="flex items-center gap-1.5 text-slate-300">
                 <Radio className="h-3.5 w-3.5 text-cyan-400" />
                 Voice Mode: {voiceModeLabel}
               </span>
+              {(voiceStatus?.is_speaking || assistantState === "speaking") && (
+                <span className="rounded border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-200">
+                  Audio: Playing
+                </span>
+              )}
+              {assistantState === "interrupted" && (
+                <span className="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-200">
+                  Speech Interrupted
+                </span>
+              )}
               {voiceStatus?.tts_output_device_name && (
                 <span
                   className="max-w-[180px] truncate text-slate-400"
