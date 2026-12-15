@@ -1,0 +1,138 @@
+"""Typed application configuration and structured path management."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    """Runtime settings loaded from environment variables and .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(PROJECT_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = Field(default="JARVIS AI 3.0", alias="JARVIS_APP_NAME")
+    app_version: str = "0.1.0"
+    env: Literal["development", "production", "test"] = Field(
+        default="development", alias="JARVIS_ENV"
+    )
+    host: str = Field(default="127.0.0.1", alias="JARVIS_HOST")
+    port: int = Field(default=8000, alias="JARVIS_PORT")
+    log_level: str = Field(default="INFO", alias="JARVIS_LOG_LEVEL")
+    cors_origins_raw: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173,app://-",
+        alias="JARVIS_CORS_ORIGINS",
+    )
+
+    db_path_raw: str = Field(default="data/jarvis.db", alias="JARVIS_DB_PATH")
+    captures_dir_raw: str = Field(default="data/captures", alias="JARVIS_CAPTURES_DIR")
+    logs_dir_raw: str = Field(default="data/logs", alias="JARVIS_LOGS_DIR")
+
+    groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    ai_provider: str = Field(default="groq", alias="JARVIS_AI_PROVIDER")
+    groq_model: str = Field(default="openai/gpt-oss-120b", alias="JARVIS_GROQ_MODEL")
+    groq_fallback_model: str = Field(
+        default="openai/gpt-oss-20b", alias="JARVIS_GROQ_FALLBACK_MODEL"
+    )
+    vision_model: str = Field(
+        default="qwen/qwen3.8-27b",
+        alias="JARVIS_VISION_MODEL",
+    )
+    vision_models_dir_raw: str = Field(
+        default="data/models/vision",
+        alias="JARVIS_VISION_MODELS_DIR",
+    )
+    detection_device: Literal["auto", "gpu", "cpu"] = Field(
+        default="auto",
+        alias="JARVIS_DETECTION_DEVICE",
+    )
+
+    wake_word: str = Field(default="jarvis", alias="JARVIS_WAKE_WORD")
+    wake_sensitivity: float = Field(default=0.5, alias="JARVIS_WAKE_SENSITIVITY")
+    vosk_model_dir_raw: str = Field(
+        default="data/models/vosk-model-small-en-us-0.15",
+        alias="JARVIS_VOSK_MODEL_DIR",
+    )
+    voice_auto_start: bool = Field(default=False, alias="JARVIS_VOICE_AUTO_START")
+    voice_device_index: int | None = Field(default=None, alias="JARVIS_VOICE_DEVICE_INDEX")
+    tts_provider: Literal["f5_tts", "sapi5"] = Field(
+        default="f5_tts", alias="JARVIS_TTS_PROVIDER"
+    )
+    tts_voice: str = Field(default="", alias="JARVIS_TTS_VOICE")
+    tts_rate: int = Field(default=145, alias="JARVIS_TTS_RATE")
+    tts_volume: float = Field(default=1.0, alias="JARVIS_TTS_VOLUME")
+    tts_output_device_index: int | None = Field(
+        default=None, alias="JARVIS_TTS_OUTPUT_DEVICE_INDEX"
+    )
+    conversation_timeout: float = Field(default=8.0, alias="JARVIS_CONVERSATION_TIMEOUT")
+    tesseract_cmd: str = Field(default="", alias="TESSERACT_CMD")
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Parse comma-separated CORS origins."""
+        return [o.strip() for o in self.cors_origins_raw.split(",") if o.strip()]
+
+    @property
+    def db_path(self) -> Path:
+        """Resolve SQLite database path relative to project root."""
+        return self._resolve_path(self.db_path_raw)
+
+    @property
+    def captures_dir(self) -> Path:
+        """Resolve screenshot/camera capture directory."""
+        return self._resolve_path(self.captures_dir_raw)
+
+    @property
+    def logs_dir(self) -> Path:
+        """Resolve log directory."""
+        return self._resolve_path(self.logs_dir_raw)
+
+    @property
+    def vosk_model_dir(self) -> Path:
+        """Resolve local Vosk speech/wake-word model directory."""
+        return self._resolve_path(self.vosk_model_dir_raw)
+
+    @property
+    def vision_models_dir(self) -> Path:
+        """Resolve local ONNX vision models directory."""
+        return self._resolve_path(self.vision_models_dir_raw)
+
+    @property
+    def resolved_tesseract_cmd(self) -> Path | None:
+        """Resolve Tesseract executable path, repairing accidental \\t escapes in .env."""
+        raw = self.tesseract_cmd.strip().replace("\t", r"\t")
+        if raw:
+            candidate = Path(raw)
+            if candidate.exists():
+                return candidate
+        for default_path in (
+            Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+            Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
+        ):
+            if default_path.exists():
+                return default_path
+        return None
+
+    def _resolve_path(self, raw: str) -> Path:
+        path = Path(raw)
+        return path if path.is_absolute() else PROJECT_ROOT / path
+
+    def ensure_directories(self) -> None:
+        """Create required runtime directories if missing."""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.captures_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

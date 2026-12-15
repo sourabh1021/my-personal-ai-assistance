@@ -1,0 +1,56 @@
+{
+  "profile_name": "JARVIS_SHAAN",
+  "status": "candidate_pending_user_approval",
+  "created_at": "2026-12-14T05:45:00+05:30",
+  "model": {
+    "name": "F5TTS_v1_Base",
+    "package": "f5-tts",
+    "package_version": "1.2.0",
+    "checkpoint_path": "D:\\python\\jarvis 3.0\\voice_lab\\models_cache\\models--SWivid--F5-TTS\\snapshots\\84e5a410d9cead4de2f847e7c9369a6440bdfaca\\F5TTS_v1_Base\\model_1250000.safetensors",
+    "vocoder": "charactr/vocos-mel-24khz",
+    "cache_dir": "D:\\python\\jarvis 3.0\\voice_lab\\models_cache",
+    "code_license": "MIT",
+    "weights_license": "CC-BY-NC-4.0 (official SWivid/F5-TTS HuggingFace checkpoint; non-commercial restriction applies to pretrained weights)"
+  },
+  "runtime": {
+    "venv_python": "D:\\python\\jarvis 3.0\\voice_lab\\.venv\\Scripts\\python.exe",
+    "python_version": "3.11.9",
+    "torch_version": "2.11.0+cu128",
+    "device": "cuda",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU"
+  },
+  "reference": {
+    "source_mp3": "D:\\python\\jarvis 3.0\\assets\\voice_reference\\shaan-audio.mp3",
+    "selected_excerpt_id": "excerpt_04",
+    "audio_path": "D:\\python\\jarvis 3.0\\voice_lab\\reference\\excerpt_04.wav",
+    "transcript_path": "D:\\python\\jarvis 3.0\\voice_lab\\reference\\excerpt_04.txt",
+    "transcript": "Excellent. The task has been completed successfully. I am always ready when you need me. Just say Jarvis, and I will be here.",
+    "duration_s": 6.815,
+    "sample_rate_hz": 24000,
+    "channels": 1,
+    "rms_dbfs": -17.68,
+    "peak_dbfs": -4.07,
+    "clipped_samples": 0
+  },
+  "inference_settings": {
+    "ode_method": "euler",
+    "use_ema": true,
+    "nfe_step": 12,
+    "fp16": true,
+    "cfg_strength": 2.0,
+    "sway_sampling_coef": -1.0,
+    "speed": 0.66,
+    "target_rms": 0.1,
+    "cross_fade_duration": 0.15,
+    "remove_silence": false,
+    "output_sample_rate_hz": 24000,
+    "cache_preprocessed_ref_audio": true
+  },
+  "benchmark_summary": {
+    "cold_load_seconds": 7.052,
+    "load_peak_vram_mb": 1990.2,
+    "inference_peak_vram_mb": 868.0,
+    "avg_rtf": 0.391,
+    "sample_outputs_dir": "D:\\python\\jarvis 3.0\\voice_lab\\outputs\\f5_v1_base\\excerpt_04"
+  }
+}

@@ -1,0 +1,718 @@
+export type AssistantState =
+  | "idle"
+  | "listening"
+  | "processing"
+  | "speaking"
+  | "interrupted"
+  | "executing_action"
+  | "error"
+  | "offline";
+
+export type NavPageId =
+  | "home"
+  | "conversations"
+  | "memory"
+  | "automation"
+  | "files"
+  | "vision"
+  | "productivity"
+  | "monitor"
+  | "settings"
+  | "about";
+
+export interface HealthResponse {
+  status: "ok" | "degraded";
+  app: string;
+  version: string;
+  env: string;
+  state: AssistantState;
+  turn_id: number;
+  services: {
+    backend: boolean;
+    database: boolean;
+    ai_configured: boolean;
+    ai_connected: boolean;
+    active_model: string | null;
+    preferred_model_available: boolean;
+    microphone_ready: boolean;
+    voice_engine_ready: boolean;
+    voice_mode?: string;
+  };
+  database_path: string;
+  timestamp: string;
+}
+
+export interface VoiceStatus {
+  active: boolean;
+  voice_mode: "off" | "wake_word" | "continuous";
+  microphone_ready: boolean;
+  microphone_error: string | null;
+  device_index: number | null;
+  wake_word: string;
+  wake_word_ready: boolean;
+  wake_word_error: string | null;
+  tts_ready: boolean;
+  tts_error: string | null;
+  is_speaking: boolean;
+  sensitivity: number;
+  conversation_timeout: number;
+  ambient_rms: number;
+  speech_threshold: number;
+  last_transcript: string;
+  last_error: string | null;
+  tts_rate: number;
+  tts_volume: number;
+  tts_voice: string;
+  tts_provider?: "f5_tts" | "sapi5" | "pyttsx3" | "none";
+  tts_provider_preferred?: "f5_tts" | "sapi5";
+  tts_voice_profile?: string;
+  tts_provider_status?: "connected" | "loading" | "fallback_active" | "error" | "unavailable";
+  tts_provider_detail?: string;
+  tts_fallback_voice?: string;
+  tts_vram_mb?: number | null;
+  tts_output_device_index?: number | null;
+  tts_output_device_name?: string;
+  audio_output_ready?: boolean;
+  startup_phase?: string;
+}
+
+export interface StartupMilestone {
+  offset_ms: number;
+  detail: string;
+}
+
+export interface StartupStatus {
+  phase: "initializing" | "requested" | "synthesizing" | "playing" | "completed" | "failed";
+  audio_output_device: string;
+  error: string | null;
+  milestones: Record<string, StartupMilestone>;
+  missing: string[];
+}
+
+export interface VoiceDiagnostics {
+  selected_mic_name: string;
+  device_index: number | null;
+  resolved_device_index: number | null;
+  connection_status: string;
+  input_sample_rate: number;
+  target_sample_rate: number;
+  input_channels: number;
+  live_input_rms: number;
+  noise_floor_rms: number;
+  speech_threshold: number;
+  vad_listening: boolean;
+  recording: boolean;
+  last_transcript: string;
+  stt_provider: string;
+  stt_model?: string;
+  transcription_duration_ms: number | null;
+  recognition_error: string | null;
+  microphone_error: string | null;
+  output_device_index: number | null;
+  output_device_name: string;
+  audio_output_ready: boolean;
+  diagnostic_audio_ready?: boolean;
+  raw_rms?: number;
+  raw_peak?: number;
+  processed_rms?: number;
+  processed_peak?: number;
+  per_channel_rms?: number[];
+  estimated_snr_db?: number | null;
+  clipping_percent?: number;
+  audio_duration_ms?: number;
+  resampling_quality?: string;
+  vad_start_ms?: number | null;
+  vad_end_ms?: number | null;
+  startup?: StartupStatus;
+}
+
+export interface MicTestResult {
+  status: string;
+  transcript: string;
+  provider: string;
+  stt_model?: string;
+  duration_ms: number;
+  peak_rms: number;
+  avg_rms: number;
+  sample_rate: number;
+  channels: number;
+  mic_name: string;
+  diagnostic_audio_ready?: boolean;
+  raw_rms?: number;
+  raw_peak?: number;
+  processed_rms?: number;
+  processed_peak?: number;
+  per_channel_rms?: number[];
+  estimated_snr_db?: number | null;
+  clipping_percent?: number;
+  audio_duration_ms?: number;
+  resampling_quality?: string;
+  vad_start_ms?: number | null;
+  vad_end_ms?: number | null;
+  error: string | null;
+}
+
+export interface AudioDevice {
+  index: number;
+  name: string;
+  channels: number;
+  default_samplerate: number;
+  is_default: boolean;
+}
+
+export interface TtsVoiceInfo {
+  id: string;
+  name: string;
+}
+
+export interface AutomationApp {
+  id: string;
+  display_name: string;
+  aliases: string[];
+  available: boolean;
+  resolved_path: string | null;
+  source?: "registry" | "start_menu";
+}
+
+export interface ApprovedWebsite {
+  id: string;
+  name: string;
+  category: string;
+  base_url: string;
+  search_url_template: string | null;
+  search_support: "url_template" | "ai_query_url" | "open_only";
+  requires_login: boolean;
+  aliases: string[];
+  custom: boolean;
+}
+
+export interface YouTubeVideoItem {
+  index: number;
+  title: string;
+  url: string;
+  channel: string;
+  duration_seconds: number | null;
+}
+
+export interface MediaStatus {
+  playback_state: "stopped" | "playing" | "paused";
+  last_video: {
+    title: string;
+    url: string;
+    channel: string;
+    duration_seconds: number | null;
+  } | null;
+  volume_percent: number | null;
+  muted: boolean | null;
+  limitation_note: string;
+}
+
+export interface AuditRecord {
+  id: number;
+  conversation_id: string | null;
+  action_name: string;
+  request_json: string;
+  permission_result: string;
+  execution_result: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface KnownFolder {
+  key: string;
+  label: string;
+  path: string;
+  exists: boolean;
+}
+
+export interface FileMatch {
+  index: number;
+  name: string;
+  path: string;
+  parent_dir: string;
+  is_dir: boolean;
+  size_bytes: number;
+}
+
+export interface ToolActionResponse {
+  success: boolean;
+  implemented: boolean;
+  message: string;
+  data: Record<string, unknown>;
+}
+
+export interface ChatMessage {
+  id: number;
+  conversation_id: string;
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  action_status?: string | null;
+  input_mode: "voice" | "text";
+  interrupted: number;
+  created_at: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  started_at: string;
+  last_active_at: string;
+  summary: string;
+  is_active: number;
+  message_count?: number;
+}
+
+export type MemoryCategory =
+  | "preference"
+  | "project"
+  | "personal"
+  | "fact"
+  | "workflow"
+  | "general";
+
+export interface MemoryItem {
+  id: number;
+  category: MemoryCategory;
+  content: string;
+  keywords: string;
+  source_conversation_id: string | null;
+  consent_given: boolean;
+  importance: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicSettings {
+  app_name: string;
+  env: string;
+  ai_provider: string;
+  groq_configured: boolean;
+  groq_key_masked: string;
+  groq_model: string;
+  groq_fallback_model: string;
+  active_model: string | null;
+  preferred_model_available: boolean;
+  vision_model: string;
+  wake_word: string;
+  conversation_timeout: number;
+  tts_rate: number;
+  tts_volume: number;
+}
+
+export interface VerifyAiResponse {
+  connected: boolean;
+  preferred_model: string;
+  active_model: string | null;
+  preferred_available: boolean;
+  available_models_count: number;
+  available_models: string[];
+  error_code: string | null;
+  message: string;
+}
+
+export interface WsEvent<T = Record<string, unknown>> {
+  type: string;
+  payload: T;
+  timestamp: string;
+}
+
+export interface BackendLifecycleStatus {
+  status: "starting" | "connected" | "error" | "stopped";
+  message: string;
+  url: string;
+}
+
+export interface JarvisDesktopBridge {
+  platform: string;
+  minimizeWindow: () => Promise<void>;
+  toggleMaximizeWindow: () => Promise<boolean>;
+  closeWindow: () => Promise<void>;
+  isWindowMaximized: () => Promise<boolean>;
+  getBackendStatus: () => Promise<BackendLifecycleStatus>;
+  restartBackend: () => Promise<BackendLifecycleStatus>;
+  onBackendStatus: (cb: (status: BackendLifecycleStatus) => void) => () => void;
+  onMaximizeChange: (cb: (isMaximized: boolean) => void) => () => void;
+}
+
+export interface VisionProviderInfo {
+  configured: boolean;
+  preferred_model: string;
+  active_model: string | null;
+  verified: boolean;
+  available_models: string[];
+  note: string;
+}
+
+export interface VisionStatus {
+  provider: VisionProviderInfo;
+  tesseract_available: boolean;
+  ocr_available?: boolean;
+  ocr_languages?: string[];
+  screenshot_count: number;
+  document_count?: number;
+  image_count?: number;
+  visual_memory_count?: number;
+  detection_available?: boolean;
+  scene_available?: boolean;
+  face_detection_available?: boolean;
+  permissions: {
+    screenshot_capture: "allow" | "ask";
+    image_analyze: "allow" | "ask";
+    ocr_extract?: "allow" | "ask";
+    camera_capture?: "allow" | "ask";
+  };
+}
+
+export interface MonitorBounds {
+  index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  is_virtual: boolean;
+}
+
+export interface ScreenRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScreenshotRecord {
+  id: string;
+  mode: "full" | "window" | "region";
+  window_title: string;
+  region: ScreenRegion | null;
+  width: number;
+  height: number;
+  size_bytes: number;
+  created_at: string;
+  analyzed: boolean;
+  last_question: string;
+  last_answer: string;
+  model_used: string;
+  image_url: string;
+}
+
+export interface VisionAnalysis {
+  success: boolean;
+  answer: string;
+  model_used: string | null;
+  error_code: string | null;
+  error_message: string;
+  latency_ms: number;
+  compressed_bytes: number;
+  width: number;
+  height: number;
+}
+
+export type DocumentTaskType =
+  | "summarize"
+  | "key_points"
+  | "entities_dates"
+  | "topics"
+  | "tables_numbers"
+  | "structured"
+  | "qa";
+
+export interface DocumentPageResult {
+  page_number: number;
+  extraction_method: "pdf_text" | "ocr" | "mixed";
+  text: string;
+  headings: string[];
+  tables: string[];
+  mean_confidence: number;
+  word_count: number;
+  low_confidence_count: number;
+  warnings: string[];
+}
+
+export interface DocumentRecord {
+  id: string;
+  filename: string;
+  source_type: "pdf" | "image" | "screenshot";
+  mime_type: string;
+  size_bytes: number;
+  page_count: number;
+  language: string;
+  extraction_summary: string;
+  mean_confidence: number;
+  total_words: number;
+  warnings: string[];
+  created_at: string;
+  sha256_prefix: string;
+  last_ai_task: string;
+  last_ai_answer: string;
+  last_ai_model: string;
+  preview_url: string;
+}
+
+export interface DocumentBundle {
+  document: DocumentRecord;
+  pages: DocumentPageResult[];
+  full_text: string;
+}
+
+export interface DocumentAnalysisOutput {
+  success: boolean;
+  task: DocumentTaskType;
+  answer: string;
+  model_used: string | null;
+  error_code: string | null;
+  error_message: string;
+  sent_chars: number;
+  truncated: boolean;
+  cloud_sent: boolean;
+}
+
+export interface OcrResult {
+  text: string;
+  language: string;
+  mean_confidence: number;
+  word_count: number;
+  low_confidence_count: number;
+  warnings: string[];
+  width: number;
+  height: number;
+  preprocess?: {
+    applied_steps: string[];
+    osd_rotation_deg: number;
+    deskew_angle_deg: number;
+    processed_width: number;
+    processed_height: number;
+  } | null;
+}
+
+export type ImageAnalysisMode =
+  | "describe"
+  | "objects"
+  | "scene"
+  | "chart_diagram"
+  | "screenshot"
+  | "qa"
+  | "compare";
+
+export interface StoredImageRecord {
+  id: string;
+  filename: string;
+  mime_type: string;
+  format_name: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  sha256_prefix: string;
+  created_at: string;
+  last_mode: string;
+  last_summary: string;
+  last_model: string;
+  preview_url: string;
+}
+
+export interface DetectedObjectItem {
+  name: string;
+  location: string;
+  description: string;
+  confidence: number | null;
+}
+
+export interface ImageUnderstandingOutput {
+  success: boolean;
+  mode: ImageAnalysisMode;
+  summary: string;
+  raw_answer: string;
+  structured: {
+    objects?: DetectedObjectItem[];
+    sections?: Record<string, string>;
+  };
+  objects: DetectedObjectItem[];
+  model_used: string | null;
+  error_code: string | null;
+  error_message: string;
+  latency_ms: number;
+  width: number;
+  height: number;
+  compressed_bytes: number;
+  cloud_sent: boolean;
+}
+
+export type DetectionDevice = "auto" | "gpu" | "cpu";
+
+export interface DetectedBox {
+  object_index: number;
+  class_id: number;
+  class_name: string;
+  confidence: number;
+  bbox_xyxy: [number, number, number, number];
+  width: number;
+  height: number;
+  normalized_xyxy: [number, number, number, number];
+}
+
+export interface DetectionRecord {
+  id: string;
+  source_name: string;
+  model_name: string;
+  coordinate_convention: string;
+  requested_device: string;
+  execution_provider: string;
+  confidence_threshold: number;
+  image_width: number;
+  image_height: number;
+  total_count: number;
+  counts_by_class: Record<string, number>;
+  detections: DetectedBox[];
+  inference_ms: number;
+  class_filter: string[];
+  created_at: string;
+  preview_url: string;
+}
+
+export interface SceneCandidate {
+  category: string;
+  raw_label: string;
+  confidence: number;
+}
+
+export interface SceneRecognitionResult {
+  success: boolean;
+  primary_scene: string;
+  raw_label: string;
+  confidence: number | null;
+  uncertain: boolean;
+  secondary_categories: SceneCandidate[];
+  explanation: string;
+  model_name: string;
+  execution_provider: string;
+  inference_ms: number;
+  error_code: string | null;
+  error_message: string;
+}
+
+export interface DetectionStatusResponse {
+  detection: {
+    model_name: string;
+    model_license: string;
+    model_available: boolean;
+    supported_class_count: number;
+    supported_classes: string[];
+    coordinate_convention: string;
+    default_device: string;
+    available_providers: string[];
+    gpu_available: boolean;
+    preferred_execution_provider: string;
+    history_count: number;
+  };
+  scene: {
+    model_name: string;
+    model_license: string;
+    model_available: boolean;
+    category_count: number;
+    default_device: string;
+  };
+}
+
+export interface DetectionAnalyzeResponse {
+  detection: DetectionRecord;
+  scene: SceneRecognitionResult | null;
+  ai_interpretation: ImageUnderstandingOutput | null;
+}
+
+export interface CameraDeviceInfo {
+  index: number;
+  name: string;
+  backend: string;
+  width: number;
+  height: number;
+}
+
+export interface DetectedFace {
+  track_id: number | null;
+  bbox_xyxy: [number, number, number, number];
+  normalized_xyxy: [number, number, number, number];
+  confidence: number;
+  center: [number, number];
+  normalized_center: [number, number];
+  frame_region: string;
+}
+
+export interface WebcamStatus {
+  active: boolean;
+  device_index: number | null;
+  device_name: string;
+  resolution: { width: number; height: number };
+  target_fps: number;
+  actual_fps: number;
+  latency_ms: number;
+  confidence_threshold: number;
+  face_present: boolean;
+  face_count: number;
+  faces: DetectedFace[];
+  active_track_ids: number[];
+  execution_provider: string;
+  model_available: boolean;
+  dropped_frames: number;
+  error: string;
+  permission?: "allow" | "ask";
+  frame_jpeg_b64?: string;
+}
+
+export type VisualSourceType =
+  | "screenshot"
+  | "uploaded_image"
+  | "document_ocr"
+  | "object_detection"
+  | "scene_recognition"
+  | "webcam_snapshot";
+
+export interface VisualContextItem {
+  id: string;
+  conversation_id: string | null;
+  source_type: VisualSourceType;
+  source_ref_id: string;
+  title: string;
+  thumbnail_url: string;
+  width: number;
+  height: number;
+  ocr_summary: string;
+  ocr_confidence: number | null;
+  object_summary: string;
+  object_counts: Record<string, number>;
+  scene_category: string;
+  scene_confidence: number | null;
+  user_question: string;
+  analysis_summary: string;
+  provenance: Record<string, boolean>;
+  saved_memory_id: number | null;
+  is_temporary: boolean;
+  saved_to_long_term: boolean;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VisualFollowUpResponse {
+  item: VisualContextItem;
+  answer: string;
+  used_vision_model: boolean;
+  model_used: string;
+}
+
+export interface VisualCompareResponse {
+  primary: VisualContextItem;
+  secondary: VisualContextItem;
+  answer: string;
+  model_used: string;
+  used_vision_model: boolean;
+}
+
+export interface VisualSaveMemoryResponse {
+  item: VisualContextItem;
+  memory: MemoryItem;
+}
+
+declare global {
+  interface Window {
+    jarvisDesktop?: JarvisDesktopBridge;
+  }
+}

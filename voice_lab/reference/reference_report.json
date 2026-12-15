@@ -1,0 +1,65 @@
+{
+  "source_mp3": "D:\\python\\jarvis 3.0\\assets\\voice_reference\\shaan-audio.mp3",
+  "full_wav": {
+    "sample_rate_hz": 24000,
+    "channels": 1,
+    "duration_s": 56.8,
+    "rms_dbfs": -17.67,
+    "peak_dbfs": -3.79,
+    "clipped_samples": 0
+  },
+  "excerpts": [
+    {
+      "sample_rate_hz": 24000,
+      "channels": 1,
+      "duration_s": 10.42,
+      "rms_dbfs": -18.42,
+      "peak_dbfs": -4.05,
+      "clipped_samples": 0,
+      "file": "D:\\python\\jarvis 3.0\\voice_lab\\reference\\excerpt_01.wav",
+      "source_span_s": [
+        0.0,
+        10.42
+      ]
+    },
+    {
+      "sample_rate_hz": 24000,
+      "channels": 1,
+      "duration_s": 7.598,
+      "rms_dbfs": -16.8,
+      "peak_dbfs": -3.79,
+      "clipped_samples": 0,
+      "file": "D:\\python\\jarvis 3.0\\voice_lab\\reference\\excerpt_02.wav",
+      "source_span_s": [
+        10.42,
+        18.11
+      ]
+    },
+    {
+      "sample_rate_hz": 24000,
+      "channels": 1,
+      "duration_s": 7.429,
+      "rms_dbfs": -17.79,
+      "peak_dbfs": -4.13,
+      "clipped_samples": 0,
+      "file": "D:\\python\\jarvis 3.0\\voice_lab\\reference\\excerpt_03.wav",
+      "source_span_s": [
+        25.68,
+        33.3
+      ]
+    },
+    {
+      "sample_rate_hz": 24000,
+      "channels": 1,
+      "duration_s": 6.815,
+      "rms_dbfs": -17.68,
+      "peak_dbfs": -4.07,
+      "clipped_samples": 0,
+      "file": "D:\\python\\jarvis 3.0\\voice_lab\\reference\\excerpt_04.wav",
+      "source_span_s": [
+        40.6,
+        47.59
+      ]
+    }
+  ]
+}

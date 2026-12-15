@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Runtime Data
+data/
+!data/.gitkeep
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/dist-electron/
+frontend/.vite/
+*.tsbuildinfo
+
+# Voice Lab large model caches & generated audio
+voice_lab/.venv/
+voice_lab/models_cache/
+voice_lab/outputs/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
