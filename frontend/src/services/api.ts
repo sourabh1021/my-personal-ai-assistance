@@ -18,6 +18,7 @@ import type {
   ImageAnalysisMode,
   ImageUnderstandingOutput,
   KnownFolder,
+  LanguagePreference,
   MediaStatus,
   MemoryCategory,
   MemoryItem,
@@ -241,8 +242,10 @@ export function fetchVoiceDiagnostics(): Promise<VoiceDiagnostics> {
 export function updatePublicSettings(payload: {
   auto_startup_greeting?: boolean;
   custom_vocabulary?: string[];
+  groq_api_key?: string;
   groq_model?: string;
   groq_fallback_model?: string;
+  language_preference?: LanguagePreference;
 }): Promise<PublicSettings> {
   return requestJson<PublicSettings>("/api/settings", {
     method: "PATCH",
@@ -251,11 +254,30 @@ export function updatePublicSettings(payload: {
   });
 }
 
-export function runMicTest(durationSeconds = 4.5, expectedText = ""): Promise<MicTestResult> {
+export function runMicTest(
+  durationSeconds = 4.5,
+  expectedText = "",
+  saveRecording?: boolean
+): Promise<MicTestResult> {
   return requestJson<MicTestResult>("/api/voice/mic-test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ duration_seconds: durationSeconds, expected_text: expectedText }),
+    body: JSON.stringify({
+      duration_seconds: durationSeconds,
+      expected_text: expectedText,
+      save_recording: saveRecording,
+    }),
+  });
+}
+
+export function setDiagnosticConsent(enabled: boolean): Promise<{
+  diagnostic_recording_consent: boolean;
+  diagnostic_audio_ready: boolean;
+}> {
+  return requestJson("/api/voice/diagnostic-consent", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
   });
 }
 
@@ -873,4 +895,380 @@ export function clearVisualMemorySession(
 ): Promise<{ cleared: number }> {
   const qs = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
   return requestJson(`/api/vision/memory${qs}`, { method: "DELETE" });
+}
+
+export function fetchSystemOverview(): Promise<import("../types/jarvis").SystemOverviewResponse> {
+  return requestJson("/api/system/overview");
+}
+
+export function controlSystemVolume(payload: {
+  action: "volume_up" | "volume_down" | "volume_set" | "mute" | "unmute";
+  volume_percent?: number;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/volume", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function controlSystemBrightness(payload: {
+  action: "up" | "down" | "set" | "status" | "min" | "max";
+  percent?: number;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/brightness", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function controlSystemWifi(payload: {
+  action: "status" | "list" | "connect" | "disconnect" | "enable" | "disable";
+  ssid?: string;
+  user_confirmed?: boolean;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/wifi", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function controlSystemBluetooth(payload: {
+  action: "status" | "list" | "enable" | "disable" | "connect" | "disconnect";
+  device_name?: string;
+  user_confirmed?: boolean;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/bluetooth", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function controlSystemPower(payload: {
+  action: "status" | "lock" | "sleep" | "restart" | "shutdown" | "cancel_shutdown";
+  delay_seconds?: number;
+  user_confirmed?: boolean;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/power", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchSystemProcesses(): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/processes");
+}
+
+export function controlSystemWindow(payload: {
+  action: "focus" | "minimize" | "maximize";
+  target: string;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/processes/window", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function closeSystemProcess(payload: {
+  target: string;
+  force?: boolean;
+  user_confirmed?: boolean;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/system/processes/close", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchProductivityOverview(): Promise<
+  import("../types/jarvis").ProductivityOverviewResponse
+> {
+  return requestJson("/api/productivity/overview");
+}
+
+export function createProductivityTask(payload: {
+  title: string;
+  description?: string;
+  due_date?: string | null;
+  due_time?: string | null;
+  due_text?: string;
+  priority?: string;
+  category?: string;
+  tags?: string[];
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/tasks", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateProductivityTask(
+  taskId: string,
+  payload: Record<string, unknown>
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/tasks/${encodeURIComponent(taskId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteProductivityTask(
+  taskId: string,
+  userConfirmed: boolean
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(
+    `/api/productivity/tasks/${encodeURIComponent(taskId)}?user_confirmed=${userConfirmed}`,
+    { method: "DELETE" }
+  );
+}
+
+export function createProductivityReminder(payload: {
+  title: string;
+  when_text?: string;
+  remind_at_utc?: string | null;
+  recurrence?: string;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/reminders", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function snoozeProductivityReminder(
+  reminderId: string,
+  minutes = 15
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/reminders/${encodeURIComponent(reminderId)}/snooze`, {
+    method: "POST",
+    body: JSON.stringify({ minutes }),
+  });
+}
+
+export function rescheduleProductivityReminder(
+  reminderId: string,
+  payload: { when_text?: string; remind_at_utc?: string | null }
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/reminders/${encodeURIComponent(reminderId)}/reschedule`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function setProductivityReminderStatus(
+  reminderId: string,
+  status: "dismissed" | "completed" | "cancelled"
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/reminders/${encodeURIComponent(reminderId)}/status`, {
+    method: "POST",
+    body: JSON.stringify({ status }),
+  });
+}
+
+export function deleteProductivityReminder(
+  reminderId: string,
+  userConfirmed: boolean
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(
+    `/api/productivity/reminders/${encodeURIComponent(reminderId)}?user_confirmed=${userConfirmed}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchProductivityNotes(params?: {
+  include_archived?: boolean;
+  q?: string;
+}): Promise<{ notes: import("../types/jarvis").ProductivityNote[] }> {
+  const qs = new URLSearchParams();
+  if (params?.include_archived) qs.set("include_archived", "true");
+  if (params?.q?.trim()) qs.set("q", params.q.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson(`/api/productivity/notes${suffix}`);
+}
+
+export function createProductivityNote(payload: {
+  title?: string;
+  content: string;
+  category?: string;
+  tags?: string[];
+  pinned?: boolean;
+  save_to_memory?: boolean;
+  memory_consent_given?: boolean;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/notes", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateProductivityNote(
+  noteId: string,
+  payload: Record<string, unknown>
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/notes/${encodeURIComponent(noteId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteProductivityNote(
+  noteId: string,
+  userConfirmed: boolean
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(
+    `/api/productivity/notes/${encodeURIComponent(noteId)}?user_confirmed=${userConfirmed}`,
+    { method: "DELETE" }
+  );
+}
+
+export function createCalendarEvent(payload: {
+  title: string;
+  when_text?: string;
+  start_at_utc?: string | null;
+  duration_minutes?: number;
+  category?: string;
+  location?: string;
+  recurrence?: string;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/calendar", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteCalendarEvent(
+  eventId: string,
+  userConfirmed: boolean
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(
+    `/api/productivity/calendar/${encodeURIComponent(eventId)}?user_confirmed=${userConfirmed}`,
+    { method: "DELETE" }
+  );
+}
+
+export function startFocusSession(payload: {
+  subject: string;
+  duration_minutes?: number;
+  mode?: string;
+  task_id?: string | null;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/focus/start", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function pauseFocusSession(
+  sessionId: string
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/focus/${encodeURIComponent(sessionId)}/pause`, {
+    method: "POST",
+  });
+}
+
+export function resumeFocusSession(
+  sessionId: string
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/focus/${encodeURIComponent(sessionId)}/resume`, {
+    method: "POST",
+  });
+}
+
+export function finishFocusSession(
+  sessionId: string,
+  status: "completed" | "cancelled" = "completed"
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/focus/${encodeURIComponent(sessionId)}/finish`, {
+    method: "POST",
+    body: JSON.stringify({ status }),
+  });
+}
+
+export function fetchDailyPlan(
+  availableMinutes?: number
+): Promise<{
+  date: string;
+  working_hours: string;
+  blocks: Array<Record<string, unknown>>;
+  top_priorities: Array<{ id: string; title: string; priority: string }>;
+  overdue_count: number;
+}> {
+  const qs = availableMinutes ? `?available_minutes=${availableMinutes}` : "";
+  return requestJson(`/api/productivity/plan${qs}`);
+}
+
+export function deferLowPriorityTasks(
+  userConfirmed: boolean
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/plan/defer-low-priority", {
+    method: "POST",
+    body: JSON.stringify({ user_confirmed: userConfirmed }),
+  });
+}
+
+export function fetchDailyBriefing(): Promise<{
+  date: string;
+  friendly_date: string;
+  summary: string;
+}> {
+  return requestJson("/api/productivity/briefing");
+}
+
+export function updateNotificationStatus(
+  notifId: string,
+  status: "unread" | "acknowledged" | "snoozed" | "dismissed"
+): Promise<{ notification: import("../types/jarvis").ProductivityNotificationRecord }> {
+  return requestJson(`/api/productivity/notifications/${encodeURIComponent(notifId)}/status`, {
+    method: "POST",
+    body: JSON.stringify({ status }),
+  });
+}
+
+export function updateNotificationPreferences(payload: Record<string, unknown>): Promise<{
+  preferences: import("../types/jarvis").ProductivityOverviewResponse["notification_preferences"];
+}> {
+  return requestJson("/api/productivity/notifications/preferences", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function setProductivityPreference(payload: {
+  key: string;
+  value: unknown;
+  consent_given?: boolean;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/preferences", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createEmailDraft(payload: {
+  recipient: string;
+  subject: string;
+  body: string;
+}): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson("/api/productivity/email/drafts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function sendEmailDraft(
+  draftId: string,
+  userConfirmed: boolean
+): Promise<import("../types/jarvis").ToolExecutionResponse> {
+  return requestJson(`/api/productivity/email/drafts/${encodeURIComponent(draftId)}/send`, {
+    method: "POST",
+    body: JSON.stringify({ user_confirmed: userConfirmed }),
+  });
+}
+
+export function deleteEmailDraft(
+  draftId: string,
+  userConfirmed: boolean
+): Promise<{ deleted: boolean; draft_id: string }> {
+  return requestJson(
+    `/api/productivity/email/drafts/${encodeURIComponent(draftId)}?user_confirmed=${userConfirmed}`,
+    { method: "DELETE" }
+  );
 }

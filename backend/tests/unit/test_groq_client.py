@@ -263,3 +263,53 @@ async def test_rate_limited_primary_falls_back_to_secondary_model() -> None:
     )
     assert used == "openai/gpt-oss-20b"
     assert reply == "Fallback reply ok"
+
+
+async def test_json_validate_max_tokens_recovers_and_intent_parses_fenced_json() -> None:
+    from ai_engine.intent import IntentRecognizer, IntentType
+
+    calls: list[dict] = []
+
+    class _JsonRecoverGroq:
+        def __init__(self) -> None:
+            self.models = SimpleNamespace(list=self._list)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _list(self):
+            return SimpleNamespace(data=[SimpleNamespace(id="openai/gpt-oss-20b")])
+
+        async def _create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise BadRequestError(
+                    "Failed to generate JSON: max completion tokens reached",
+                    response=_dummy_response(400),
+                    body={"error": {"code": "json_validate_failed"}},
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=(
+                                '```json\n'
+                                '{"intent": "chat", "confidence": 0.91, "parameters": {}}\n'
+                                '```'
+                            )
+                        )
+                    )
+                ]
+            )
+
+    client = GroqClient(
+        api_key="gsk_test_key",
+        preferred_model="openai/gpt-oss-20b",
+        fallback_model="openai/gpt-oss-20b",
+        client_factory=lambda **_: _JsonRecoverGroq(),
+    )
+    recognizer = IntentRecognizer(client)
+    res = await recognizer.recognize("Tell me a nuanced story about stars.")
+    assert res.intent == IntentType.CHAT
+    assert res.source == "llm"
+    assert calls[0]["max_tokens"] == 1024
+    assert calls[0]["reasoning_effort"] == "low"
+    assert "response_format" not in calls[1]

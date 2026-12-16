@@ -11,10 +11,12 @@ from typing import Any
 
 import numpy as np
 
+from config import resolve_app_root
+
 logger = logging.getLogger("jarvis.voice.vad")
 
 DEFAULT_VAD_MODEL_PATH = (
-    Path(__file__).resolve().parent.parent.parent / "data" / "models" / "vad" / "silero_vad.onnx"
+    resolve_app_root() / "data" / "models" / "vad" / "silero_vad.onnx"
 )
 
 
@@ -46,11 +48,11 @@ class VadConfig:
     frame_samples: int = 512  # 32 ms at 16 kHz
     speech_prob_threshold: float = 0.45
     pre_roll_ms: int = 560
-    post_roll_ms: int = 224
+    post_roll_ms: int = 160
     min_speech_ms: int = 160
-    short_silence_ms: int = 480
-    long_silence_ms: int = 980
-    long_speech_switch_ms: int = 320
+    short_silence_ms: int = 448
+    long_silence_ms: int = 864
+    long_speech_switch_ms: int = 1200
     max_utterance_ms: int = 18000
 
     @property
@@ -91,7 +93,12 @@ class SileroVadDetector:
 
     CONTEXT_SAMPLES = 64
 
-    def __init__(self, model_path: Path | None = None, sample_rate: int = 16000) -> None:
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        sample_rate: int = 16000,
+        defer_load: bool = False,
+    ) -> None:
         self._model_path = model_path or DEFAULT_VAD_MODEL_PATH
         self._sample_rate = sample_rate
         self._session: Any = None
@@ -101,6 +108,15 @@ class SileroVadDetector:
         self._context = np.zeros((1, self.CONTEXT_SAMPLES), dtype=np.float32)
         self._sr_arr = np.array(sample_rate, dtype=np.int64)
         self._last_prob = 0.0
+        self._loaded = False
+        if not defer_load:
+            self.ensure_loaded()
+
+    def ensure_loaded(self) -> None:
+        """Load the Silero ONNX session once if not already initialized."""
+        if self._loaded:
+            return
+        self._loaded = True
         self._load_model()
 
     def _load_model(self) -> None:
@@ -208,6 +224,8 @@ class EndpointFrameResult:
     discarded_noise: bool = False
     speech_prob: float = 0.0
     is_speech_active: bool = False
+    state: str = "idle"
+    endpoint_wait_ms: float = 0.0
 
 
 class SpeechEndpointDetector:
@@ -228,8 +246,8 @@ class SpeechEndpointDetector:
         self._onset_streak = 0
         self._voiced_frames = len(self._utterance)
         self._silent_frames = 0
-        self._post_roll_left = 0
         self._start_ts = time.monotonic()
+        self._last_voiced_ts = self._start_ts
         self._vad_start_ts = self._start_ts - 0.56 if self._speaking else self._start_ts
 
     @property
@@ -258,11 +276,11 @@ class SpeechEndpointDetector:
         is_strong_energy = rms >= max(speech_threshold * 1.45, ambient_rms * 4.0)
         extreme_energy = rms >= max(speech_threshold * 3.0, ambient_rms * 8.0)
         if self._vad.engine_name == "silero_onnx":
-            # Require mild RMS above floor; allow sustained high-SNR energy (>=3 frames) cleanly
             above_floor = rms >= max(ambient_rms * 1.35, 70.0)
             silero_hit = (prob >= self._cfg.speech_prob_threshold and above_floor) or (
                 is_strong_energy and prob >= 0.25
             )
+            # Single-frame spikes/thumps fail 3-frame onset streak unless neural Silero agrees
             frame_is_speech = silero_hit or extreme_energy
             frame_continues_speech = (
                 (prob >= max(0.28, self._cfg.speech_prob_threshold * 0.65) and above_floor)
@@ -284,21 +302,26 @@ class SpeechEndpointDetector:
                 )
                 if trigger_onset:
                     self._speaking = True
+                    self._last_voiced_ts = ts
                     self._vad_start_ts = max(
                         self._start_ts - 0.56,
                         ts - (self._cfg.pre_roll_ms / 1000.0),
                     )
                     self._utterance.extend(self._pre_roll)
                     self._silent_frames = 0
-                    self._post_roll_left = 0
                     self._voiced_frames = max(self._onset_streak, 1)
             else:
                 self._onset_streak = 0
-            return EndpointFrameResult(speech_prob=prob, is_speech_active=self._speaking)
+            return EndpointFrameResult(
+                speech_prob=prob,
+                is_speech_active=self._speaking,
+                state="speech_detected" if self._speaking else "idle",
+            )
 
         self._utterance.append(frame)
         if frame_continues_speech:
             self._silent_frames = 0
+            self._last_voiced_ts = ts
             if frame_is_speech or rms >= max(speech_threshold * 0.72, ambient_rms * 1.85):
                 self._voiced_frames += 1
         else:
@@ -329,17 +352,29 @@ class SpeechEndpointDetector:
                     discarded_noise=True,
                     speech_prob=prob,
                     is_speech_active=False,
+                    state="discarded_noise",
                 )
 
             payload = b"".join(self._utterance)
             v_start = self._vad_start_ts
             v_end = ts
+            wait_ms = round(max(0.0, (ts - self._last_voiced_ts) * 1000.0), 1)
+            self._utterance.clear()
+            self._pre_roll.clear()
+            self._speaking = False
+            self._onset_streak = 0
+            self._voiced_frames = 0
+            self._silent_frames = 0
+            self._vad.reset()
             return EndpointFrameResult(
                 utterance_pcm=payload,
                 vad_start_ts=v_start,
                 vad_end_ts=v_end,
                 speech_prob=prob,
-                is_speech_active=True,
+                is_speech_active=False,
+                state="utterance_complete",
+                endpoint_wait_ms=wait_ms,
             )
 
-        return EndpointFrameResult(speech_prob=prob, is_speech_active=True)
+        stage = "endpoint_pending" if self._silent_frames >= 2 else "speech_detected"
+        return EndpointFrameResult(speech_prob=prob, is_speech_active=True, state=stage)

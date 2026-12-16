@@ -32,6 +32,11 @@ class VoiceConfigRequest(BaseModel):
 class MicTestRequest(BaseModel):
     duration_seconds: float = Field(default=4.5, ge=1.5, le=10.0)
     expected_text: str = Field(default="", max_length=1000)
+    save_recording: bool | None = None
+
+
+class DiagnosticConsentRequest(BaseModel):
+    enabled: bool
 
 
 class MicCalibrationRequest(BaseModel):
@@ -89,11 +94,24 @@ async def run_microphone_test(
     """Capture a standalone spoken sample and verify STT without sending it to AI chat."""
     duration = body.duration_seconds if body is not None else 4.5
     expected = body.expected_text.strip() if body is not None and body.expected_text else ""
-    if expected:
+    save_rec = body.save_recording if body is not None else None
+    if expected or save_rec is not None:
         return await asyncio.to_thread(
-            container.voice_manager.run_mic_test, duration, expected_text=expected
+            container.voice_manager.run_mic_test,
+            duration,
+            expected_text=expected,
+            save_recording=save_rec,
         )
     return await asyncio.to_thread(container.voice_manager.run_mic_test, duration)
+
+
+@router.post("/diagnostic-consent")
+async def set_diagnostic_consent(
+    body: DiagnosticConsentRequest,
+    container: ContainerDep,
+) -> dict[str, object]:
+    """Opt in or out of retaining temporary in-memory diagnostic WAV audio."""
+    return container.voice_manager.set_diagnostic_recording_consent(body.enabled)
 
 
 @router.post("/calibrate")

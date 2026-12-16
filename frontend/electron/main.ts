@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, Notification } from "electron";
 import { ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -16,6 +16,24 @@ const BACKEND_PORT = 8000;
 const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "";
 const APP_LAUNCH_ID = randomUUID();
+
+const CUSTOM_USER_DATA_DIR = (process.env.JARVIS_USER_DATA_DIR || "").trim();
+if (CUSTOM_USER_DATA_DIR) {
+  app.setPath("userData", CUSTOM_USER_DATA_DIR);
+} else if (app.isPackaged) {
+  app.setPath("userData", path.join(app.getPath("appData"), "JARVIS AI 3.0"));
+}
+
+function writeElectronLog(level: string, message: string): void {
+  try {
+    const logDir = path.join(app.getPath("userData"), "data", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const line = `[${new Date().toISOString()}] [${level}] ${message}\n`;
+    fs.appendFileSync(path.join(logDir, "electron-main.log"), line, "utf-8");
+  } catch {
+    // Non-fatal logging fallback
+  }
+}
 
 let mainWindow: BrowserWindow | null = null;
 let backendProcess: ChildProcess | null = null;
@@ -51,9 +69,9 @@ function resolvePythonExecutable(projectRoot: string): string {
   return "python";
 }
 
-function readEnvFileVar(projectRoot: string, key: string): string | null {
+function readEnvFileVar(envRoot: string, key: string): string | null {
   try {
-    const envPath = path.join(projectRoot, ".env");
+    const envPath = path.join(envRoot, ".env");
     if (!fs.existsSync(envPath)) return null;
     const raw = fs.readFileSync(envPath, "utf-8");
     for (const line of raw.split(/\r?\n/)) {
@@ -92,7 +110,7 @@ async function waitForBackendReady(timeoutMs = 20000): Promise<boolean> {
     if (await checkHealthOnce()) {
       return true;
     }
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 100));
   }
   return false;
 }
@@ -116,9 +134,11 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
 
   const projectRoot = resolveProjectRoot();
   const backendDir = path.join(projectRoot, "backend");
+  const packagedBackendExe = path.join(backendDir, "jarvis-backend.exe");
+  const usePackagedBackend = app.isPackaged && fs.existsSync(packagedBackendExe);
   const pythonExe = resolvePythonExecutable(projectRoot);
 
-  if (!fs.existsSync(path.join(backendDir, "main.py"))) {
+  if (!usePackagedBackend && !fs.existsSync(path.join(backendDir, "main.py"))) {
     const missing: BackendLifecycleStatus = {
       status: "error",
       message: `Backend entrypoint not found in ${backendDir}`,
@@ -128,10 +148,22 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
     return missing;
   }
 
+  const userDataDir = CUSTOM_USER_DATA_DIR || app.getPath("userData");
+  const envRoot = app.isPackaged ? userDataDir : projectRoot;
+  writeElectronLog(
+    "INFO",
+    `Launching backend (packaged=${usePackagedBackend}, userData=${userDataDir})`
+  );
   const backendEnv: NodeJS.ProcessEnv = {
     ...process.env,
     JARVIS_APP_LAUNCH_ID: APP_LAUNCH_ID,
   };
+  if (app.isPackaged) {
+    fs.mkdirSync(userDataDir, { recursive: true });
+    backendEnv.JARVIS_ENV = "production";
+    backendEnv.JARVIS_APP_ROOT = projectRoot;
+    backendEnv.JARVIS_USER_DATA_DIR = userDataDir;
+  }
   for (const key of [
     "GROQ_API_KEY",
     "JARVIS_GROQ_MODEL",
@@ -140,24 +172,31 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
     "JARVIS_GROQ_FALLBACK_MODEL",
     "GROQ_FALLBACK_MODEL",
   ]) {
-    const fileVal = readEnvFileVar(projectRoot, key);
+    const fileVal = readEnvFileVar(envRoot, key);
     if (fileVal) {
       backendEnv[key] = fileVal;
-    } else if (fs.existsSync(path.join(projectRoot, ".env"))) {
+    } else if (fs.existsSync(path.join(envRoot, ".env"))) {
       delete backendEnv[key];
     }
   }
 
-  backendProcess = spawn(
-    pythonExe,
-    ["-m", "uvicorn", "main:app", "--host", BACKEND_HOST, "--port", String(BACKEND_PORT)],
-    {
-      cwd: backendDir,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: backendEnv,
-    }
-  );
+  backendProcess = usePackagedBackend
+    ? spawn(packagedBackendExe, ["--host", BACKEND_HOST, "--port", String(BACKEND_PORT)], {
+        cwd: backendDir,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: backendEnv,
+      })
+    : spawn(
+        pythonExe,
+        ["-m", "uvicorn", "main:app", "--host", BACKEND_HOST, "--port", String(BACKEND_PORT)],
+        {
+          cwd: backendDir,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: backendEnv,
+        }
+      );
   managedBackendPid = backendProcess.pid ?? null;
 
   backendProcess.stderr?.on("data", (chunk: Buffer) => {
@@ -179,8 +218,9 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
     }
   });
 
-  const ok = await waitForBackendReady();
+  const ok = await waitForBackendReady(usePackagedBackend ? 45000 : 20000);
   if (ok) {
+    writeElectronLog("INFO", "Backend health check succeeded.");
     const connected: BackendLifecycleStatus = {
       status: "connected",
       message: "JARVIS backend online",
@@ -190,6 +230,7 @@ async function startBackend(): Promise<BackendLifecycleStatus> {
     return connected;
   }
 
+  writeElectronLog("ERROR", "Timed out waiting for JARVIS backend health check.");
   const failed: BackendLifecycleStatus = {
     status: "error",
     message: "Timed out waiting for JARVIS backend health check.",
@@ -225,6 +266,7 @@ function resolveIconPath(): string | undefined {
   const candidates = [
     path.resolve(__dirname, "..", "electron", "assets", "icon.ico"),
     path.resolve(__dirname, "..", "electron", "assets", "icon.png"),
+    path.resolve(__dirname, "..", "dist", "icon.png"),
     path.resolve(__dirname, "..", "public", "icon.png"),
   ];
   return candidates.find((p) => fs.existsSync(p));
@@ -296,6 +338,41 @@ ipcMain.handle("backend:restart", async () => {
   stopBackendProcess();
   await new Promise((r) => setTimeout(r, 300));
   return startBackend();
+});
+
+ipcMain.handle("notification:show", (_event, payload: { title?: string; body?: string }) => {
+  if (!Notification.isSupported()) {
+    console.warn("[notification] Native Windows notifications not supported in this runtime.");
+    return false;
+  }
+  const safeTitle = String(payload?.title || "JARVIS AI 3.0").trim().slice(0, 140) || "JARVIS AI 3.0";
+  const safeBody = String(payload?.body || "").trim().slice(0, 400);
+  try {
+    const toast = new Notification({
+      title: safeTitle,
+      body: safeBody,
+      icon: resolveIconPath(),
+    });
+    toast.on("show", () => {
+      console.info(`[notification] Delivered toast (title_len=${safeTitle.length})`);
+    });
+    toast.on("failed", (_ev, errorText) => {
+      console.error(`[notification] Delivery failed: ${errorText}`);
+    });
+    toast.on("click", () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    });
+    toast.show();
+    return true;
+  } catch (err) {
+    console.error(
+      `[notification] Failed to show native toast: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return false;
+  }
 });
 
 app.whenReady().then(async () => {

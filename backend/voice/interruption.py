@@ -6,9 +6,22 @@ from typing import Literal
 
 StopAction = Literal["stop", "wait", "cancel", "command"]
 
-STOP_WORDS = {"stop", "enough", "quiet", "be quiet", "shut up", "stop speaking", "stop talking"}
-CANCEL_WORDS = {"cancel", "never mind", "nevermind", "abort"}
-WAIT_WORDS = {"wait", "hold on", "pause", "one second", "hang on"}
+STOP_WORDS = {
+    "stop",
+    "enough",
+    "quiet",
+    "be quiet",
+    "shut up",
+    "stop speaking",
+    "stop talking",
+    "bas",
+    "bas karo",
+    "chup",
+    "बस",
+    "बस करो",
+}
+CANCEL_WORDS = {"cancel", "never mind", "nevermind", "abort", "रद्द करो"}
+WAIT_WORDS = {"wait", "hold on", "pause", "one second", "hang on", "ruko", "रुको"}
 
 
 class InterruptionCoordinator:

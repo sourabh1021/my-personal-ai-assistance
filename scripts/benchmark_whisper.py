@@ -18,8 +18,9 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 
-from config import get_settings  # noqa: E402
 from groq import Groq  # noqa: E402
+
+from config import get_settings  # noqa: E402
 from voice.evaluation import (  # noqa: E402
     DEFAULT_EVALUATION_DATASET,
     add_synthetic_noise_pcm,
@@ -139,12 +140,13 @@ def main() -> int:
             "long_01", "long_02", "long_05", "long_09",
         }
         selected = [s for s in DEFAULT_EVALUATION_DATASET if s.sample_id in pick_ids]
-        noisy_subset = [
-            s for s in selected if s.sample_id in {"short_01", "short_11", "med_01", "med_05", "long_01", "long_05"}
-        ]
+        noisy_ids = {"short_01", "short_11", "med_01", "med_05", "long_01", "long_05"}
+        noisy_subset = [s for s in selected if s.sample_id in noisy_ids]
 
         models = ["whisper-large-v3", "whisper-large-v3-turbo"]
-        results: dict[str, Any] = {m: {"clean": [], "noisy_raw": [], "noisy_proc": []} for m in models}
+        results: dict[str, Any] = {
+            m: {"clean": [], "noisy_raw": [], "noisy_proc": []} for m in models
+        }
 
         print(
             f"Benchmarking {len(selected)} clean + {len(noisy_subset)} noisy samples x 2 models...",

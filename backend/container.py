@@ -6,9 +6,10 @@ from dataclasses import dataclass
 
 from ai_engine.conversation import ConversationEngine
 from ai_engine.groq_client import GroqClient
-from ai_engine.intent import IntentRecognizer
+from ai_engine.intent import IntentRecognizer, IntentResult, IntentType
+from ai_engine.language_manager import LanguageManager, analyze_utterance_language
 from ai_engine.model_config import resolve_chat_model_config
-from ai_engine.planner import ActionPlanner
+from ai_engine.planner import ActionPlanner, PlanValidationError, build_command_representation
 from ai_engine.response_generator import ResponseGenerator
 from ai_engine.tool_registry import ToolRegistry, build_default_tool_registry
 from automation.app_launcher import AppLauncher
@@ -16,6 +17,7 @@ from automation.browser import BrowserAutomation
 from automation.file_manager import FileManager
 from automation.media_control import MediaController
 from automation.platform_registry import PlatformRegistry
+from automation.system import SystemControlManager
 from config import Settings
 from core.events import EventBus
 from core.state_machine import AssistantStateMachine
@@ -23,8 +25,9 @@ from memory.conversation_memory import ConversationMemory
 from memory.database import Database, run_migrations
 from memory.long_term_memory import LongTermMemory
 from memory.retrieval import MemoryRetriever
+from productivity.manager import ProductivityManager
 from security.audit_log import AuditLogger
-from security.permissions import PermissionManager
+from security.permissions import PermissionManager, RiskLevel
 from vision.document_qa import DocumentAnalyzer
 from vision.documents import DocumentService
 from vision.face_detection import FaceDetectionService
@@ -57,6 +60,7 @@ class AppContainer:
     browser_automation: BrowserAutomation
     file_manager: FileManager
     media_controller: MediaController
+    system_manager: SystemControlManager
     screenshot_service: ScreenshotService
     vision_provider: VisionProvider
     ocr_service: OcrService
@@ -68,12 +72,26 @@ class AppContainer:
     face_detector: FaceDetectionService
     webcam_service: WebcamService
     visual_memory: VisualMemoryService
+    productivity: ProductivityManager
     tool_registry: ToolRegistry
     groq_client: GroqClient
+    language_manager: LanguageManager
     intent_recognizer: IntentRecognizer
     action_planner: ActionPlanner
     conversation_engine: ConversationEngine
     voice_manager: VoiceManager
+    cloud_verify_task: asyncio.Task[None] | None = None
+
+    async def shutdown_background_tasks(self) -> None:
+        """Cancel and await any background startup verification tasks cleanly."""
+        task = self.cloud_verify_task
+        self.cloud_verify_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     def __setattr__(self, name: str, value: object) -> None:
         object.__setattr__(self, name, value)
@@ -171,6 +189,13 @@ async def build_container(
         migration_notices=migration_notices,
     )
     document_analyzer = DocumentAnalyzer(groq_client)
+    system_manager = SystemControlManager(media_controller=media_controller)
+    productivity = ProductivityManager(
+        database=database,
+        event_bus=event_bus,
+        long_term_memory=long_term_memory,
+        state_machine=state_machine,
+    )
 
     tool_registry = build_default_tool_registry(
         permissions,
@@ -190,8 +215,16 @@ async def build_container(
         scene_recognizer=scene_recognizer,
         webcam_service=webcam_service,
         visual_memory=visual_memory,
+        system_manager=system_manager,
+        productivity_manager=productivity,
     )
 
+    persisted_lang_pref = await database.get_user_setting(
+        "language_preference", settings.language_preference
+    )
+    language_manager = LanguageManager(
+        preference=str(persisted_lang_pref or settings.language_preference)  # type: ignore[arg-type]
+    )
     intent_recognizer = IntentRecognizer(
         groq_client,
         platform_registry=platform_registry,
@@ -212,15 +245,14 @@ async def build_container(
         visual_memory=visual_memory,
         image_understanding=image_understanding,
         permissions=permissions,
+        language_manager=language_manager,
     )
 
     persisted_auto_greeting = await database.get_user_setting(
         "auto_startup_greeting", settings.auto_startup_greeting
     )
     persisted_vocab = await database.get_user_setting("custom_vocabulary", [])
-    env_vocab = [
-        v.strip() for v in settings.stt_custom_vocabulary_raw.split(",") if v.strip()
-    ]
+    env_vocab = [v.strip() for v in settings.stt_custom_vocabulary_raw.split(",") if v.strip()]
     merged_vocab = list(dict.fromkeys([*(persisted_vocab or []), *env_vocab]))
 
     voice_manager = voice_manager_override or VoiceManager(
@@ -240,7 +272,12 @@ async def build_container(
         groq_api_key="" if settings.env == "test" else settings.groq_api_key,
         stt_primary_model=settings.stt_primary_model,
         stt_secondary_model=settings.stt_secondary_model,
-        stt_language=settings.stt_language,
+        stt_language=(
+            language_manager.preference
+            if settings.stt_language == "auto"
+            else settings.stt_language
+        ),
+        language_manager=language_manager,
         vad_model_path=settings.vad_model_path,
         vad_threshold=settings.vad_threshold,
         vad_pre_roll_ms=settings.vad_pre_roll_ms,
@@ -251,6 +288,7 @@ async def build_container(
         auto_startup_greeting=bool(persisted_auto_greeting),
         auto_listen_after_greeting=(settings.env != "test"),
         custom_vocabulary=merged_vocab,
+        defer_audio_models=(settings.env != "test"),
     )
     import os
 
@@ -264,6 +302,21 @@ async def build_container(
         turn = await conversation_engine.process_user_message(
             transcript,
             input_mode="voice",
+            stt_detected_language=voice_manager.last_detected_language,
+            stt_confidence=voice_manager.last_language_confidence,
+            stt_is_code_switched=voice_manager.last_is_code_switched,
+            stt_uncertain=voice_manager.last_stt_uncertain,
+            stt_transcript_candidates=voice_manager.last_stt_candidates or None,
+            stt_audio_quality_ok=voice_manager.last_stt_audio_quality_ok,
+            stt_reliability=voice_manager.last_stt_reliability,
+        )
+        voice_manager.record_turn_diagnostics(
+            intent=turn.intent.intent.value,
+            target=turn.target_extracted,
+            planned_action=turn.plan.actions[0].tool_name if turn.plan.actions else None,
+            execution_result=turn.action_status,
+            error_category=turn.error_category,
+            timings=turn.timings,
         )
         return turn.spoken_text or str(turn.assistant_message.get("content", ""))
 
@@ -271,25 +324,115 @@ async def build_container(
         turn = await conversation_engine.process_user_message(
             transcript,
             input_mode="voice",
+            stt_detected_language=voice_manager.last_detected_language,
+            stt_confidence=voice_manager.last_language_confidence,
+            stt_is_code_switched=voice_manager.last_is_code_switched,
+            stt_uncertain=voice_manager.last_stt_uncertain,
+            stt_transcript_candidates=voice_manager.last_stt_candidates or None,
+            stt_audio_quality_ok=voice_manager.last_stt_audio_quality_ok,
+            stt_reliability=voice_manager.last_stt_reliability,
             on_first_token=on_first_token,
             on_sentence=on_sentence,
         )
+        voice_manager.record_turn_diagnostics(
+            intent=turn.intent.intent.value,
+            target=turn.target_extracted,
+            planned_action=turn.plan.actions[0].tool_name if turn.plan.actions else None,
+            execution_result=turn.action_status,
+            error_category=turn.error_category,
+            timings=turn.timings,
+        )
         return turn.spoken_text or str(turn.assistant_message.get("content", ""))
+
+    def preview_mic_test_transcript(
+        transcript: str, stt_meta: dict[str, object]
+    ) -> dict[str, object]:
+        lang_res = analyze_utterance_language(
+            transcript,
+            stt_detected_language=(
+                str(stt_meta["detected_language"]) if stt_meta.get("detected_language") else None
+            ),
+            stt_is_code_switched=bool(stt_meta.get("is_code_switched")),
+        )
+        intent_res = intent_recognizer.classify_by_rules(transcript)
+        if intent_res is None:
+            intent_res = IntentResult(
+                intent=IntentType.CHAT,
+                confidence=0.85,
+                parameters={"topic": transcript},
+                source="fallback",
+            )
+        try:
+            plan = action_planner.build_plan(intent_res)
+        except PlanValidationError:
+            plan = action_planner.build_plan(
+                IntentResult(
+                    intent=IntentType.CHAT, confidence=0.5, parameters={}, source="fallback"
+                )
+            )
+        tool_spec = (
+            tool_registry.get(plan.actions[0].tool_name)
+            if (plan.mode == "action" and plan.actions)
+            else None
+        )
+        confirm_req = bool(
+            tool_spec is not None
+            and tool_spec.risk_level in {RiskLevel.SENSITIVE, RiskLevel.CRITICAL}
+        )
+        raw_cands = stt_meta.get("transcript_candidates")
+        cands = list(raw_cands) if isinstance(raw_cands, list) else None
+        cmd_repr = build_command_representation(
+            intent_res,
+            plan,
+            language=lang_res.detected_language,
+            audio_quality_ok=bool(stt_meta.get("audio_quality_ok", True)),
+            transcription_reliability=str(stt_meta.get("reliability") or "high"),
+            transcript_candidates=cands,
+            confirmation_required=confirm_req,
+        )
+        return {
+            "detected_language": lang_res.detected_language,
+            "detected_intent": cmd_repr.intent,
+            "identified_target": cmd_repr.target,
+            "parameters": cmd_repr.parameters,
+            "planned_action": cmd_repr.action or "chat",
+            "safe_to_execute": bool(
+                cmd_repr.confidence_assessment.overall_actionable
+                and not cmd_repr.confirmation_required
+            ),
+            "confirmation_required": cmd_repr.confirmation_required,
+            "uncertainty_reason": cmd_repr.confidence_assessment.uncertainty_reason,
+        }
 
     voice_manager.bind_loop(asyncio.get_running_loop())
     voice_manager.set_command_callback(handle_voice_command)
     voice_manager.set_stream_command_callback(handle_voice_command_streamed)
-
-    if groq_client.is_configured and settings.env != "test":
-        await groq_client.verify_models()
-    if vision_provider.is_configured and settings.env != "test":
-        await vision_provider.verify()
+    voice_manager.set_mic_test_preview_callback(preview_mic_test_transcript)
 
     if settings.voice_auto_start and settings.env != "test":
         loop = asyncio.get_running_loop()
         voice_manager.start(loop, continuous=False)
 
     voice_manager.mark_backend_ready()
+    await productivity.start()
+
+    async def _verify_cloud_providers_bg() -> None:
+        if groq_client.is_configured:
+            try:
+                await groq_client.verify_models()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("jarvis.startup").debug("Groq startup verify failed: %s", exc)
+        if vision_provider.is_configured:
+            try:
+                await vision_provider.verify()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("jarvis.startup").debug("Vision startup verify failed: %s", exc)
+
+    cloud_verify_task: asyncio.Task[None] | None = None
+    if settings.env != "test" and (groq_client.is_configured or vision_provider.is_configured):
+        cloud_verify_task = asyncio.create_task(
+            _verify_cloud_providers_bg(), name="jarvis-cloud-verify"
+        )
 
     return AppContainer(
         settings=settings,
@@ -306,6 +449,7 @@ async def build_container(
         browser_automation=browser_automation,
         file_manager=file_manager,
         media_controller=media_controller,
+        system_manager=system_manager,
         screenshot_service=screenshot_service,
         vision_provider=vision_provider,
         ocr_service=ocr_service,
@@ -317,10 +461,13 @@ async def build_container(
         face_detector=face_detector,
         webcam_service=webcam_service,
         visual_memory=visual_memory,
+        productivity=productivity,
         tool_registry=tool_registry,
         groq_client=groq_client,
+        language_manager=language_manager,
         intent_recognizer=intent_recognizer,
         action_planner=action_planner,
         conversation_engine=conversation_engine,
         voice_manager=voice_manager,
+        cloud_verify_task=cloud_verify_task,
     )

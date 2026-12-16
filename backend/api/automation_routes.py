@@ -1,5 +1,7 @@
 """REST routes for Windows app automation, browser actions, and file management."""
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -8,6 +10,25 @@ from automation.platform_registry import PlatformCategory
 from core.errors import PermissionDeniedError, ToolExecutionError
 
 router = APIRouter(tags=["automation"])
+
+
+async def _exec_automation_tool(
+    container: ContainerDep,
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    user_confirmed: bool = False,
+) -> dict[str, object]:
+    """Run an automation tool via ToolRegistry with uniform 403/400 error mapping."""
+    try:
+        out = await container.tool_registry.execute(
+            tool_name, args, user_confirmed=user_confirmed
+        )
+        return out.model_dump()
+    except PermissionDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ToolExecutionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class LaunchAppRequest(BaseModel):
@@ -111,14 +132,11 @@ async def search_inside_platform(
     container: ContainerDep,
 ) -> dict[str, object]:
     """Search inside a requested platform via ToolRegistry."""
-    try:
-        out = await container.tool_registry.execute(
-            "search_platform",
-            {"platform": body.platform, "query": body.query},
-        )
-        return out.model_dump()
-    except PermissionDeniedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return await _exec_automation_tool(
+        container,
+        "search_platform",
+        {"platform": body.platform, "query": body.query},
+    )
 
 
 @router.get("/api/media/status")
@@ -133,8 +151,7 @@ async def search_youtube_videos(
     container: ContainerDep,
 ) -> dict[str, object]:
     """Search YouTube via yt-dlp and open YouTube search results."""
-    out = await container.tool_registry.execute("youtube_search", {"query": body.query})
-    return out.model_dump()
+    return await _exec_automation_tool(container, "youtube_search", {"query": body.query})
 
 
 @router.post("/api/media/youtube/play")
@@ -143,8 +160,7 @@ async def play_youtube_video(
     container: ContainerDep,
 ) -> dict[str, object]:
     """Resolve and play top YouTube video via yt-dlp."""
-    out = await container.tool_registry.execute("youtube_play", {"query": body.query})
-    return out.model_dump()
+    return await _exec_automation_tool(container, "youtube_play", {"query": body.query})
 
 
 @router.post("/api/media/control")
@@ -153,30 +169,19 @@ async def control_media(
     container: ContainerDep,
 ) -> dict[str, object]:
     """Execute pause, resume, next, previous, stop, volume, or mute/unmute."""
-    out = await container.tool_registry.execute("media_control", {"action": body.action})
-    return out.model_dump()
+    return await _exec_automation_tool(container, "media_control", {"action": body.action})
 
 
 @router.post("/api/automation/websites/open")
 async def open_website(body: OpenWebsiteRequest, container: ContainerDep) -> dict[str, object]:
     """Open an allowlisted website via ToolRegistry."""
-    try:
-        out = await container.tool_registry.execute("open_website", {"target": body.target})
-        return out.model_dump()
-    except PermissionDeniedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ToolExecutionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _exec_automation_tool(container, "open_website", {"target": body.target})
 
 
 @router.post("/api/automation/google-search")
 async def google_search(body: GoogleSearchRequest, container: ContainerDep) -> dict[str, object]:
     """Open a Google search query in the default browser."""
-    try:
-        out = await container.tool_registry.execute("google_search", {"query": body.query})
-        return out.model_dump()
-    except PermissionDeniedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return await _exec_automation_tool(container, "google_search", {"query": body.query})
 
 
 @router.get("/api/automation/audit")
@@ -202,25 +207,17 @@ async def search_files(
     root: str = Query(default="", max_length=256),
 ) -> dict[str, object]:
     """Search files and folders via ToolRegistry."""
-    out = await container.tool_registry.execute(
+    return await _exec_automation_tool(
+        container,
         "file_search",
-        {
-            "query": q,
-            "extension": ext or None,
-            "root": root or None,
-        },
+        {"query": q, "extension": ext or None, "root": root or None},
     )
-    return out.model_dump()
 
 
 @router.post("/api/files/open")
 async def open_file_or_folder(body: FileOpenRequest, container: ContainerDep) -> dict[str, object]:
     """Open a file or folder path via ToolRegistry."""
-    try:
-        out = await container.tool_registry.execute("file_open", {"target": body.target})
-        return out.model_dump()
-    except PermissionDeniedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return await _exec_automation_tool(container, "file_open", {"target": body.target})
 
 
 @router.post("/api/files/select")
@@ -228,11 +225,11 @@ async def select_numbered_file(
     body: FileSelectRequest, container: ContainerDep
 ) -> dict[str, object]:
     """Open a numbered file search result via ToolRegistry."""
-    out = await container.tool_registry.execute(
+    return await _exec_automation_tool(
+        container,
         "file_select",
         {"index": body.index, "open_containing": body.open_containing},
     )
-    return out.model_dump()
 
 
 @router.post("/api/files/delete")
@@ -240,12 +237,9 @@ async def delete_file_with_confirmation(
     body: FileDeleteRequest, container: ContainerDep
 ) -> dict[str, object]:
     """Delete a file only when explicitly confirmed."""
-    try:
-        out = await container.tool_registry.execute(
-            "file_delete",
-            {"path": body.path},
-            user_confirmed=body.confirmed,
-        )
-        return out.model_dump()
-    except PermissionDeniedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return await _exec_automation_tool(
+        container,
+        "file_delete",
+        {"path": body.path},
+        user_confirmed=body.confirmed,
+    )

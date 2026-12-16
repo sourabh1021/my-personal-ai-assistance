@@ -11,7 +11,7 @@ async def test_migrations_create_core_and_memory_tables_and_are_idempotent(
     db = Database(tmp_path / "migrations.db")
 
     first_run = await run_migrations(db)
-    assert first_run == [1, 2, 3]
+    assert first_run == [1, 2, 3, 4]
 
     second_run = await run_migrations(db)
     assert second_run == []
@@ -33,6 +33,15 @@ async def test_migrations_create_core_and_memory_tables_and_are_idempotent(
         "memories",
         "memories_fts",
         "visual_context_items",
+        "tasks",
+        "calendar_events",
+        "reminders",
+        "notes",
+        "notes_fts",
+        "focus_sessions",
+        "productivity_preferences",
+        "notification_records",
+        "email_drafts",
     }
     assert expected.issubset(table_names)
     await db.dispose()

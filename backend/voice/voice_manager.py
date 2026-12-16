@@ -70,7 +70,8 @@ class VoiceManager:
         groq_api_key: str = "",
         stt_primary_model: str = "whisper-large-v3",
         stt_secondary_model: str = "whisper-large-v3-turbo",
-        stt_language: str = "en-US",
+        stt_language: str = "auto",
+        language_manager: Any = None,
         vad_model_path: Path | None = None,
         vad_threshold: float = 0.45,
         vad_pre_roll_ms: int = 560,
@@ -85,6 +86,7 @@ class VoiceManager:
         stt_engine: SpeechToTextEngine | None = None,
         wake_detector: VoskWakeWordDetector | None = None,
         startup_tracker: StartupLifecycleTracker | None = None,
+        defer_audio_models: bool = False,
     ) -> None:
         self._bus = event_bus
         self._state = state_machine
@@ -105,13 +107,20 @@ class VoiceManager:
         self._stream_blocksize: int = self.BLOCK_SIZE
         self._active_mic_name: str = "Default Microphone"
         self._active_mic_index: int | None = device_index
+        self._active_host_api: str = ""
+        self._active_low_latency_ms: float | None = None
         self._channel_energy_ema: np.ndarray | None = None
         self._dominant_ch_idx: int = 0
+        self._channel_hold_frames: int = 0
+        self._channel_dc_offsets: list[float] = []
+        self._dead_channels: list[int] = []
+        self._phase_status: str = "single_channel"
         self._resample_buffer: np.ndarray = np.zeros(0, dtype=np.float32)
         self._native_tail: np.ndarray = np.zeros(0, dtype=np.float32)
         self._stream_phase: float = 0.0
-        self._native_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=600)
+        self._native_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=2400)
         self._last_utterance_window: tuple[float, float, float] | None = None
+        self._diagnostic_recording_consent: bool = False
         self._live_input_rms: float = 0.0
         self._vad_listening: bool = False
         self._is_recording_utterance: bool = False
@@ -121,6 +130,10 @@ class VoiceManager:
         self._last_stt_escalated: bool = False
         self._last_stt_logprob: float | None = None
         self._last_stt_no_speech_prob: float | None = None
+        self._language_manager = language_manager
+        self._last_detected_language: str = "en"
+        self._last_language_confidence: float | None = None
+        self._last_is_code_switched: bool = False
         self._last_calibration: dict[str, Any] | None = None
         self._consecutive_empty_reads: int = 0
         self._vad_config = VadConfig(
@@ -133,7 +146,11 @@ class VoiceManager:
             short_silence_ms=vad_short_silence_ms,
             long_silence_ms=vad_long_silence_ms,
         )
-        self._vad = SileroVadDetector(model_path=vad_model_path, sample_rate=self.SAMPLE_RATE)
+        self._vad = SileroVadDetector(
+            model_path=vad_model_path,
+            sample_rate=self.SAMPLE_RATE,
+            defer_load=defer_audio_models,
+        )
         self._last_audio_metrics: dict[str, Any] = {
             "raw_rms": 0.0,
             "raw_peak": 0,
@@ -151,9 +168,30 @@ class VoiceManager:
         self._mic_test_lock = threading.Lock()
         self._mic_test_active = False
         self._mic_test_queue: queue.Queue[bytes] = queue.Queue(maxsize=240)
+        self._voice_pipeline_stage: str = "IDLE"
+        self._last_stt_uncertain: bool = False
+        self._last_stt_candidates: list[str] = []
+        self._last_stt_audio_quality_ok: bool = True
+        self._last_stt_reliability: str = "high"
+        self._last_stt_error_category: str | None = None
+        self._last_turn_diagnostics: dict[str, Any] = {
+            "raw_transcript": "",
+            "normalized_transcript": "",
+            "detected_intent": None,
+            "identified_target": None,
+            "planned_action": None,
+            "execution_result": None,
+            "error_category": None,
+            "stage_latencies": {},
+        }
+        self._latency_history: deque[dict[str, float]] = deque(maxlen=60)
+        self._turn_totals: dict[str, int] = {"total": 0, "failed": 0, "timeout": 0}
 
         self._wake_detector = wake_detector or VoskWakeWordDetector(
-            vosk_model_dir, wake_word=wake_word, sample_rate=self.SAMPLE_RATE
+            vosk_model_dir,
+            wake_word=wake_word,
+            sample_rate=self.SAMPLE_RATE,
+            defer_load=defer_audio_models,
         )
         self._stt = stt_engine or SpeechToTextEngine(
             vosk_model=self._wake_detector.model,
@@ -175,6 +213,7 @@ class VoiceManager:
                 enable_f5=enable_f5_tts,
                 vosk_model=self._wake_detector.model,
                 vosk_model_dir=vosk_model_dir,
+                defer_vosk_load=defer_audio_models,
                 on_start=self._handle_tts_start,
                 on_word=self._handle_tts_word,
                 on_finish=self._handle_tts_finish,
@@ -209,15 +248,50 @@ class VoiceManager:
         self._auto_listen_after_greeting = auto_listen_after_greeting
         self._auto_listen_pending = False
         self._greeted_sessions: set[str] = set()
+        self._mic_test_preview_callback: Callable[[str, dict[str, Any]], dict[str, Any]] | None = (
+            None
+        )
 
         if tts_engine is None:
-            if hasattr(self._tts, "probe_audio_output"):
+            if hasattr(self._tts, "probe_audio_output") and not getattr(
+                self._tts, "audio_output_ready", False
+            ):
                 self._tts.probe_audio_output()
             self._sync_provider_startup_milestone()
+
+        self._models_ready_event = threading.Event()
+        if defer_audio_models:
+            threading.Thread(
+                target=self._load_deferred_audio_models,
+                name="jarvis-voice-models-loader",
+                daemon=True,
+            ).start()
+        else:
+            self._models_ready_event.set()
+
+    def _load_deferred_audio_models(self) -> None:
+        try:
+            self._vad.ensure_loaded()
+            self._wake_detector.ensure_loaded()
+            if self._wake_detector.model is not None:
+                if hasattr(self._stt, "_vosk_model") and self._stt._vosk_model is None:
+                    self._stt._vosk_model = self._wake_detector.model
+                if hasattr(self._tts, "set_vosk_model"):
+                    self._tts.set_vosk_model(self._wake_detector.model)
+        finally:
+            self._models_ready_event.set()
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Bind active FastAPI event loop so TTS/state events publish before mic start."""
         self._loop = loop
+
+    def configure_api_key(self, groq_api_key: str) -> None:
+        """Update the Groq API key used by the STT engine at runtime."""
+        if hasattr(self._stt, "configure_api_key"):
+            self._stt.configure_api_key(groq_api_key)
+        self._last_stt_model = (
+            self._stt.primary_model if groq_api_key.strip() else ""
+        )
 
     def set_command_callback(self, callback: CommandCallback) -> None:
         """Register async handler executed when a voice command is recognized."""
@@ -227,13 +301,15 @@ class VoiceManager:
         """Register streaming async handler feeding sentences straight into TTS."""
         self._stream_command_callback = callback
 
+    def set_mic_test_preview_callback(
+        self, callback: Callable[[str, dict[str, Any]], dict[str, Any]]
+    ) -> None:
+        """Register non-destructive NLU preview handler for human microphone test mode."""
+        self._mic_test_preview_callback = callback
+
     def status(self) -> dict[str, Any]:
         """Return real-time voice subsystem status."""
-        prov = (
-            self._tts.provider_status()
-            if hasattr(self._tts, "provider_status")
-            else None
-        )
+        prov = self._tts.provider_status() if hasattr(self._tts, "provider_status") else None
         snap_startup = self._startup.snapshot()
         return {
             "active": self._running,
@@ -267,13 +343,151 @@ class VoiceManager:
             "tts_fallback_voice": self._tts._voice_id,
             "tts_vram_mb": prov.vram_mb if prov else None,
             "tts_output_device_index": getattr(self._tts, "output_device_index", None),
-            "tts_output_device_name": getattr(
-                self._tts, "output_device_name", "Default Output"
-            ),
+            "tts_output_device_name": getattr(self._tts, "output_device_name", "Default Output"),
             "audio_output_ready": getattr(self._tts, "audio_output_ready", self._tts.is_available),
             "startup_phase": snap_startup.get("phase", "initializing"),
             "auto_startup_greeting": self._auto_startup_greeting,
+            "stt_provider": (
+                self._last_stt_provider
+                or ("groq_whisper_v3" if self._last_stt_model else "speech_recognition")
+            ),
+            "language_mode": (
+                self._language_manager.preference
+                if self._language_manager is not None
+                else getattr(self._stt, "language_mode", "auto")
+            ),
+            "detected_input_language": (
+                self._language_manager.last_detected_language
+                if self._language_manager is not None
+                else self._last_detected_language
+            ),
+            "current_response_language": (
+                self._language_manager.last_response_language
+                if self._language_manager is not None
+                else self._last_detected_language
+            ),
+            "is_code_switched": (
+                self._language_manager.last_is_code_switched
+                if self._language_manager is not None
+                else self._last_is_code_switched
+            ),
         }
+
+    @property
+    def last_detected_language(self) -> str:
+        return self._last_detected_language
+
+    @property
+    def last_language_confidence(self) -> float | None:
+        return self._last_language_confidence
+
+    @property
+    def last_is_code_switched(self) -> bool:
+        return self._last_is_code_switched
+
+    @property
+    def last_stt_uncertain(self) -> bool:
+        return self._last_stt_uncertain
+
+    @property
+    def last_stt_candidates(self) -> list[str]:
+        return list(self._last_stt_candidates)
+
+    @property
+    def last_stt_audio_quality_ok(self) -> bool:
+        return self._last_stt_audio_quality_ok
+
+    @property
+    def last_stt_reliability(self) -> str:
+        return self._last_stt_reliability
+
+    def _set_pipeline_stage(self, stage: str, detail: str = "") -> None:
+        """Update and broadcast the live voice pipeline stage cleanly."""
+        if self._voice_pipeline_stage == stage and not detail:
+            return
+        self._voice_pipeline_stage = stage
+        self._emit("voice.pipeline_stage", {"stage": stage, "detail": detail})
+
+    @staticmethod
+    def _percentile(values: list[float], pct: float) -> float | None:
+        if not values:
+            return None
+        s = sorted(values)
+        if len(s) == 1:
+            return round(s[0], 1)
+        idx = (len(s) - 1) * pct
+        lo = int(idx)
+        hi = min(len(s) - 1, lo + 1)
+        frac = idx - lo
+        return round(s[lo] + (s[hi] - s[lo]) * frac, 1)
+
+    def _compute_latency_summary(self) -> dict[str, Any]:
+        """Compute median (P50), P90, P95, and failure/timeout rates across recent turns."""
+        keys = (
+            "stt_ms",
+            "ai_total_ms",
+            "first_chunk_synth_ms",
+            "end_to_first_audio_ms",
+            "turn_total_ms",
+        )
+        percentiles: dict[str, dict[str, float | None]] = {}
+        hist = list(self._latency_history)
+        for k in keys:
+            vals = [float(h[k]) for h in hist if h.get(k) is not None]
+            if vals:
+                percentiles[k] = {
+                    "p50": self._percentile(vals, 0.50),
+                    "p90": self._percentile(vals, 0.90),
+                    "p95": self._percentile(vals, 0.95),
+                }
+        total = max(1, self._turn_totals["total"]) if self._turn_totals["total"] else 0
+        return {
+            "sample_count": len(hist),
+            "percentiles": percentiles,
+            "total_turns": self._turn_totals["total"],
+            "failure_rate": round(self._turn_totals["failed"] / total, 3) if total else 0.0,
+            "timeout_rate": round(self._turn_totals["timeout"] / total, 3) if total else 0.0,
+        }
+
+    def record_turn_diagnostics(
+        self,
+        *,
+        intent: str | None = None,
+        target: str | None = None,
+        planned_action: str | None = None,
+        execution_result: str | None = None,
+        error_category: str | None = None,
+        timings: dict[str, float] | None = None,
+    ) -> None:
+        """Record downstream NLU/execution/timing metadata from ConversationEngine."""
+        self._last_turn_diagnostics["detected_intent"] = intent
+        self._last_turn_diagnostics["identified_target"] = target
+        self._last_turn_diagnostics["planned_action"] = planned_action
+        self._last_turn_diagnostics["execution_result"] = execution_result
+        self._last_turn_diagnostics["error_category"] = (
+            error_category or self._last_stt_error_category
+        )
+        if timings:
+            merged = dict(self._last_turn_diagnostics.get("stage_latencies") or {})
+            merged.update(timings)
+            self._last_turn_diagnostics["stage_latencies"] = merged
+            self._latency_history.append({k: float(v) for k, v in merged.items() if v is not None})
+        self._turn_totals["total"] += 1
+        if error_category:
+            self._turn_totals["failed"] += 1
+            if "timeout" in str(error_category):
+                self._turn_totals["timeout"] += 1
+
+    def set_language_preference(self, mode: str) -> str:
+        """Update STT and LanguageManager language mode cleanly."""
+        if hasattr(self._stt, "set_language_mode"):
+            self._stt.set_language_mode(mode)
+        if self._language_manager is not None:
+            resolved = self._language_manager.set_preference(mode)
+        else:
+            resolved = mode
+        self._emit("voice.status", self.status())
+        return str(resolved)
 
     def list_outputs(self) -> list[dict[str, Any]]:
         """List available system audio output devices."""
@@ -322,15 +536,39 @@ class VoiceManager:
             else "google_speech_recognition"
         )
         conn_status = (
-            "connected"
-            if self._mic_ready
-            else ("error" if self._mic_error else "standby")
+            "connected" if self._mic_ready else ("error" if self._mic_error else "standby")
         )
+        max_dc = max((abs(v) for v in self._channel_dc_offsets), default=0.0)
+        mic_health = "healthy"
+        if self._mic_error:
+            mic_health = "disconnected"
+        elif float(self._last_audio_metrics.get("clipping_percent", 0.0) or 0.0) > 0.5:
+            mic_health = "clipping"
+        elif max_dc > 500.0:
+            mic_health = "dc_offset_high"
+        elif self._dead_channels:
+            mic_health = "dead_channels_masked"
+        elif (
+            self._running
+            and self._last_audio_metrics.get("audio_duration_ms", 0.0) > 0
+            and float(self._last_audio_metrics.get("raw_rms", 0.0) or 0.0) < 25.0
+        ):
+            mic_health = "low_signal"
+        elif not self._mic_ready and not self._running:
+            mic_health = "standby"
+
         return {
             "selected_mic_name": selected_name,
             "device_index": self._device_index,
             "resolved_device_index": resolved_idx,
             "connection_status": conn_status,
+            "host_api": self._active_host_api,
+            "low_latency_ms": self._active_low_latency_ms,
+            "mic_health": mic_health,
+            "dead_channels": list(self._dead_channels),
+            "channel_dc_offsets": list(self._channel_dc_offsets),
+            "phase_status": self._phase_status,
+            "diagnostic_recording_consent": self._diagnostic_recording_consent,
             "input_sample_rate": self._stream_samplerate,
             "target_sample_rate": self.SAMPLE_RATE,
             "input_channels": self._stream_channels,
@@ -340,8 +578,33 @@ class VoiceManager:
             "vad_listening": bool(self._vad_listening and self._running),
             "recording": bool(self._is_recording_utterance or self._mic_test_active),
             "last_transcript": self._last_transcript,
+            "pipeline_stage": self._voice_pipeline_stage,
+            "detected_intent": self._last_turn_diagnostics.get("detected_intent"),
+            "identified_target": self._last_turn_diagnostics.get("identified_target"),
+            "planned_action": self._last_turn_diagnostics.get("planned_action"),
+            "execution_result": self._last_turn_diagnostics.get("execution_result"),
+            "raw_transcript": self._last_turn_diagnostics.get("raw_transcript"),
+            "normalized_transcript": self._last_turn_diagnostics.get("normalized_transcript"),
+            "error_category": (
+                self._last_turn_diagnostics.get("error_category") or self._last_stt_error_category
+            ),
+            "stage_latencies": dict(self._last_turn_diagnostics.get("stage_latencies") or {}),
+            "latency_summary": self._compute_latency_summary(),
+            "stt_reliability": self._last_stt_reliability,
+            "transcript_candidates": list(self._last_stt_candidates),
+            "detected_input_language": (
+                self._language_manager.last_detected_language
+                if self._language_manager is not None
+                else self._last_detected_language
+            ),
+            "current_response_language": (
+                self._language_manager.last_response_language
+                if self._language_manager is not None
+                else self._last_detected_language
+            ),
             "stt_provider": stt_provider,
-            "stt_model": self._last_stt_model or (
+            "stt_model": self._last_stt_model
+            or (
                 getattr(self._stt, "primary_model", "whisper-large-v3")
                 if getattr(self._stt, "_groq_client", None) is not None
                 else "google-web-speech"
@@ -359,9 +622,7 @@ class VoiceManager:
             "silence_timeout_long_ms": self._vad_config.long_silence_ms,
             "clipping_detected": bool(self._last_audio_metrics.get("clipping_percent", 0.0) > 0.1),
             "rejected_transcripts": (
-                self._stt.quality_gate.rejected_count
-                if hasattr(self._stt, "quality_gate")
-                else 0
+                self._stt.quality_gate.rejected_count if hasattr(self._stt, "quality_gate") else 0
             ),
             "last_rejection_reason": (
                 self._stt.quality_gate.last_rejection_reason
@@ -371,19 +632,13 @@ class VoiceManager:
             "calibration": self._last_calibration,
             "auto_startup_greeting": self._auto_startup_greeting,
             "vocabulary_terms": (
-                self._stt.vocabulary.all_terms()
-                if hasattr(self._stt, "vocabulary")
-                else []
+                self._stt.vocabulary.all_terms() if hasattr(self._stt, "vocabulary") else []
             ),
             "recognition_error": self._last_error,
             "microphone_error": self._mic_error,
             "output_device_index": getattr(self._tts, "output_device_index", None),
-            "output_device_name": getattr(
-                self._tts, "output_device_name", "Default Output"
-            ),
-            "audio_output_ready": getattr(
-                self._tts, "audio_output_ready", self._tts.is_available
-            ),
+            "output_device_name": getattr(self._tts, "output_device_name", "Default Output"),
+            "audio_output_ready": getattr(self._tts, "audio_output_ready", self._tts.is_available),
             "diagnostic_audio_ready": self._last_diag_wav is not None,
             **self._last_audio_metrics,
             "startup": self._startup.snapshot(),
@@ -398,8 +653,18 @@ class VoiceManager:
         self._last_diag_wav = None
         return {"cleared": True, "diagnostic_audio_ready": False}
 
+    def set_diagnostic_recording_consent(self, enabled: bool) -> dict[str, Any]:
+        """Enable or revoke explicit consent for holding in-memory diagnostic WAV clips."""
+        self._diagnostic_recording_consent = bool(enabled)
+        if not self._diagnostic_recording_consent:
+            self._last_diag_wav = None
+        return {
+            "diagnostic_recording_consent": self._diagnostic_recording_consent,
+            "diagnostic_audio_ready": self._last_diag_wav is not None,
+        }
+
     def list_microphones(self) -> list[dict[str, Any]]:
-        """List available system microphone devices."""
+        """List available system microphone devices with host API & latency info."""
         devices: list[AudioDeviceInfo] = list_input_devices()
         return [
             {
@@ -408,6 +673,8 @@ class VoiceManager:
                 "channels": d.channels,
                 "default_samplerate": d.default_samplerate,
                 "is_default": d.is_default,
+                "host_api": d.host_api,
+                "low_latency_ms": d.low_latency_ms,
             }
             for d in devices
         ]
@@ -475,7 +742,7 @@ class VoiceManager:
         return st
 
     def _resolve_capture_params(self) -> tuple[int, int, int, str, int | None]:
-        """Inspect active input device so multi-ch arrays open at native rate/channels."""
+        """Inspect active input device, preferring low-latency WASAPI SST arrays when auto."""
         raw_cls = getattr(sd, "RawInputStream", None)
         if getattr(raw_cls, "__module__", "") != "sounddevice":
             return (
@@ -492,14 +759,30 @@ class VoiceManager:
         mic_idx = self._device_index
         try:
             dev_info = sd.query_devices(self._device_index, kind="input")
+            # Auto-upgrade truncated legacy MME Intel SST default to low-latency WASAPI SST endpoint
+            if self._device_index is None and isinstance(dev_info, dict):
+                default_name = str(dev_info.get("name", "")).strip()
+                if "intel" in default_name.lower() or "microphone array" in default_name.lower():
+                    for cand in list_input_devices():
+                        if (
+                            cand.host_api == "Windows WASAPI"
+                            and "microphone array" in cand.name.lower()
+                            and cand.channels >= 1
+                        ):
+                            wasapi_info = sd.query_devices(cand.index, kind="input")
+                            if isinstance(wasapi_info, dict):
+                                dev_info = wasapi_info
+                                mic_idx = cand.index
+                                self._active_host_api = cand.host_api
+                                self._active_low_latency_ms = cand.low_latency_ms
+                                break
             if isinstance(dev_info, dict):
                 mic_name = str(dev_info.get("name", mic_name)).strip() or mic_name
                 max_in = int(dev_info.get("max_input_channels", 1) or 1)
                 native_sr = int(
                     round(
                         float(
-                            dev_info.get("default_samplerate", self.SAMPLE_RATE)
-                            or self.SAMPLE_RATE
+                            dev_info.get("default_samplerate", self.SAMPLE_RATE) or self.SAMPLE_RATE
                         )
                     )
                 )
@@ -524,20 +807,22 @@ class VoiceManager:
     def _open_input_stream(
         self, callback: Callable[[Any, int, Any, Any], None]
     ) -> sd.RawInputStream:
-        """Open RawInputStream at native params, falling back to 16 kHz mono if rejected."""
+        """Open RawInputStream at native params, falling back to OS default/16k mono."""
         sr, ch, blk, mic_name, mic_idx = self._resolve_capture_params()
         self._channel_energy_ema = None
-        self._resample_buffer = np.zeros(0, dtype=np.float32)
+        self._channel_hold_frames = 0
         self._native_tail = np.zeros(0, dtype=np.float32)
+        self._resample_buffer = np.zeros(0, dtype=np.float32)
         self._stream_phase = 0.0
         self._native_ring.clear()
+        open_device = mic_idx if mic_idx is not None else self._device_index
         try:
             stream = sd.RawInputStream(
                 samplerate=sr,
                 blocksize=blk,
                 channels=ch,
                 dtype="int16",
-                device=self._device_index,
+                device=open_device,
                 callback=callback,
             )
             stream.start()
@@ -546,8 +831,30 @@ class VoiceManager:
             self._stream_blocksize = blk
             self._active_mic_name = mic_name
             self._active_mic_index = mic_idx
+            self._phase_status = "multi_channel_active" if ch > 1 else "single_channel"
+            self._dead_channels = []
+            self._channel_dc_offsets = []
             return stream
         except Exception:
+            if open_device != self._device_index:
+                try:
+                    fb = sd.RawInputStream(
+                        samplerate=self.SAMPLE_RATE,
+                        blocksize=self.BLOCK_SIZE,
+                        channels=1,
+                        dtype="int16",
+                        device=self._device_index,
+                        callback=callback,
+                    )
+                    fb.start()
+                    self._stream_samplerate = self.SAMPLE_RATE
+                    self._stream_channels = 1
+                    self._stream_blocksize = self.BLOCK_SIZE
+                    self._active_mic_name = mic_name
+                    self._active_mic_index = self._device_index
+                    return fb
+                except Exception:
+                    pass
             if sr == self.SAMPLE_RATE and ch == 1:
                 raise
             stream = sd.RawInputStream(
@@ -563,28 +870,61 @@ class VoiceManager:
             self._stream_channels = 1
             self._stream_blocksize = self.BLOCK_SIZE
             self._active_mic_name = mic_name
-            self._active_mic_index = mic_idx
+            self._active_mic_index = self._device_index
             return stream
 
     def _select_active_channels(self, frames_2d: np.ndarray) -> tuple[np.ndarray, list[float]]:
-        """Select dominant non-clipping hardware mic channel to avoid array comb filtering."""
-        ch_rms = [
-            float(np.sqrt(np.mean(frames_2d[:, c] * frames_2d[:, c])))
-            for c in range(frames_2d.shape[1])
-        ]
+        """Select clean DC-corrected dominant mic channel and detect dead/inverted channels."""
+        dc_offsets: list[float] = []
+        centered_cols: list[np.ndarray] = []
+        ch_rms: list[float] = []
+        for c in range(frames_2d.shape[1]):
+            col = frames_2d[:, c]
+            dc = float(np.mean(col)) if col.size else 0.0
+            ac = col - dc
+            dc_offsets.append(round(dc, 1))
+            centered_cols.append(ac)
+            ch_rms.append(float(np.sqrt(np.mean(ac * ac))) if ac.size else 0.0)
+
+        self._channel_dc_offsets = dc_offsets
         if frames_2d.shape[1] == 1:
-            return frames_2d[:, 0], ch_rms
-        clip_fracs = [
-            float(np.mean(np.abs(frames_2d[:, c]) >= 32700.0))
-            for c in range(frames_2d.shape[1])
+            self._dead_channels = []
+            self._phase_status = "single_channel"
+            return centered_cols[0], ch_rms
+
+        max_rms = max(ch_rms) if ch_rms else 0.0
+        dead = [
+            c for c, val in enumerate(ch_rms) if max_rms >= 5.0 and val < max(1.5, max_rms * 0.08)
         ]
-        clean_indices = [c for c, frac in enumerate(clip_fracs) if frac < 0.01]
-        candidates = clean_indices if clean_indices else list(range(frames_2d.shape[1]))
+        self._dead_channels = dead
+        live_indices = [c for c in range(frames_2d.shape[1]) if c not in dead] or list(
+            range(frames_2d.shape[1])
+        )
+
+        clip_fracs = [
+            float(np.mean(np.abs(frames_2d[:, c]) >= 32700.0)) for c in range(frames_2d.shape[1])
+        ]
+        clean_indices = [c for c in live_indices if clip_fracs[c] < 0.01]
+        candidates = clean_indices if clean_indices else live_indices
         best_col = max(candidates, key=lambda c: ch_rms[c])
-        return frames_2d[:, best_col], ch_rms
+
+        # Check pair phase coherence across top two live channels when >=2 live channels exist
+        if len(live_indices) >= 2:
+            c0, c1 = live_indices[0], live_indices[1]
+            denom = (ch_rms[c0] * ch_rms[c1]) * max(1, frames_2d.shape[0])
+            corr = (
+                float(np.dot(centered_cols[c0], centered_cols[c1])) / denom if denom > 1e-6 else 0.0
+            )
+            self._phase_status = (
+                "phase_inverted_avoided" if corr < -0.45 else "coherent_best_channel"
+            )
+        else:
+            self._phase_status = "dead_channels_masked" if dead else "single_live_channel"
+
+        return centered_cols[best_col], ch_rms
 
     def _downmix_and_resample(self, pcm_bytes: bytes) -> list[bytes]:
-        """Dominant-channel select + anti-aliased decimation to 16 kHz mono blocks."""
+        """DC-corrected dominant-channel selection (with hysteresis) + anti-aliased decimation."""
         if self._stream_channels == 1 and self._stream_samplerate == self.SAMPLE_RATE:
             return [pcm_bytes]
 
@@ -597,29 +937,38 @@ class VoiceManager:
             if usable <= 0:
                 return []
             frames_2d = samples[:usable].reshape(-1, self._stream_channels)
-            ch_energy = np.mean(np.abs(frames_2d), axis=0)
+            # Subtract per-block DC mean before energy comparison so DC bias never wins
+            block_means = np.mean(frames_2d, axis=0)
+            if not self._channel_dc_offsets:
+                self._channel_dc_offsets = [round(float(x), 1) for x in block_means]
+            ac_2d = frames_2d - block_means[np.newaxis, :]
+            ch_energy = np.mean(np.abs(ac_2d), axis=0)
             if (
                 self._channel_energy_ema is None
                 or self._channel_energy_ema.shape != ch_energy.shape
             ):
                 self._channel_energy_ema = ch_energy.copy()
                 self._dominant_ch_idx = int(np.argmax(self._channel_energy_ema))
+                self._channel_hold_frames = 0
             else:
-                self._channel_energy_ema = 0.88 * self._channel_energy_ema + 0.12 * ch_energy
+                self._channel_energy_ema = 0.90 * self._channel_energy_ema + 0.10 * ch_energy
                 cur = min(self._dominant_ch_idx, self._stream_channels - 1)
                 best = int(np.argmax(self._channel_energy_ema))
-                if self._channel_energy_ema[best] > self._channel_energy_ema[cur] * 1.15:
-                    self._dominant_ch_idx = best
-            mono = frames_2d[:, min(self._dominant_ch_idx, self._stream_channels - 1)]
+                if best != cur and self._channel_energy_ema[best] > max(
+                    self._channel_energy_ema[cur] * 1.28, 3.0
+                ):
+                    self._channel_hold_frames += 1
+                    if self._channel_hold_frames >= 6:
+                        self._dominant_ch_idx = best
+                        self._channel_hold_frames = 0
+                else:
+                    self._channel_hold_frames = 0
+            mono = ac_2d[:, min(self._dominant_ch_idx, self._stream_channels - 1)]
         else:
-            mono = samples
+            mono = samples - float(np.mean(samples))
 
         if self._stream_samplerate != self.SAMPLE_RATE:
-            tail = (
-                np.concatenate([self._native_tail, mono])
-                if self._native_tail.size
-                else mono
-            )
+            tail = np.concatenate([self._native_tail, mono]) if self._native_tail.size else mono
             step = float(self._stream_samplerate) / float(self.SAMPLE_RATE)
             if tail.size < 6:
                 self._native_tail = tail
@@ -664,6 +1013,7 @@ class VoiceManager:
         *,
         vad_start_ms: float | None = None,
         vad_end_ms: float | None = None,
+        save_diagnostic_wav: bool | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Resample continuous raw native capture with 58 dB Kaiser sinc and gather metrics."""
         resamp_label = (
@@ -723,14 +1073,20 @@ class VoiceManager:
             "resampling_quality": resamp_label,
             "vad_start_ms": vad_start_ms,
             "vad_end_ms": vad_end_ms,
+            "dc_offsets": list(self._channel_dc_offsets),
+            "dead_channels": list(self._dead_channels),
+            "phase_status": self._phase_status,
         }
         self._last_audio_metrics = metrics
-        self._last_diag_wav = SpeechToTextEngine._pcm_to_wav_bytes(proc_pcm, self.SAMPLE_RATE)
+        if save_diagnostic_wav is True or (save_diagnostic_wav is None):
+            self._last_diag_wav = SpeechToTextEngine._pcm_to_wav_bytes(proc_pcm, self.SAMPLE_RATE)
         return pcm_16k, metrics
 
     def start(self, loop: asyncio.AbstractEventLoop, *, continuous: bool = False) -> dict[str, Any]:
         """Initialize single microphone input stream and start worker thread."""
         self._loop = loop
+        if hasattr(self, "_models_ready_event"):
+            self._models_ready_event.wait(timeout=4.0)
         if self._running:
             if continuous:
                 self._manual_listen_requested.set()
@@ -870,6 +1226,8 @@ class VoiceManager:
         return started
 
     def _sync_provider_startup_milestone(self) -> None:
+        if not hasattr(self, "_tts"):
+            return
         prov = self._tts.provider_status() if hasattr(self._tts, "provider_status") else None
         if prov is None:
             if self._tts.is_available:
@@ -881,6 +1239,8 @@ class VoiceManager:
             self._startup.set_failed(prov.detail or "TTS provider failed")
 
     def _handle_tts_provider_status(self, _snap: Any) -> None:
+        if not hasattr(self, "_tts"):
+            return
         self._sync_provider_startup_milestone()
         self._emit("voice.status", self.status())
         self._emit("voice.startup_status", self._startup.snapshot())
@@ -929,12 +1289,20 @@ class VoiceManager:
             if self._startup_greeting_triggered or (
                 sid_clean and sid_clean in self._greeted_sessions
             ):
+                if (
+                    should_listen
+                    and self._auto_startup_greeting
+                    and not self._running
+                    and not self._auto_listen_pending
+                    and not self._tts.is_speaking
+                ):
+                    self._activate_post_greeting_listening()
                 return {
                     "started": False,
                     "already_triggered": True,
                     "waiting_for_provider": False,
                     "speech_id": None,
-                    "status": st,
+                    "status": self.status(),
                     "startup_status": self._startup.snapshot(),
                 }
             if not self._auto_startup_greeting and not allow_when_disabled:
@@ -954,7 +1322,7 @@ class VoiceManager:
                     "status": self.status(),
                     "startup_status": snap,
                 }
-            if st.get("tts_provider_status") == "loading":
+            if st.get("tts_provider_status") == "loading" and not self._tts.is_available:
                 return {
                     "started": False,
                     "already_triggered": False,
@@ -1048,6 +1416,7 @@ class VoiceManager:
             try:
                 self._mic_test_active = True
                 if not self._running:
+
                     def _cal_cb(indata: Any, _f: int, _t: Any, _s: Any) -> None:
                         for chunk in self._downmix_and_resample(bytes(indata)):
                             if not self._mic_test_queue.full():
@@ -1094,8 +1463,10 @@ class VoiceManager:
             amb_rms, base_thresh = calibrate_threshold(amb_frames, self._sensitivity)
             sp_rms_list = [compute_rms(f) for f in speech_frames if f]
             voiced_vals = sorted(r for r in sp_rms_list if r > amb_rms * 1.4)
-            speech_rms = float(np.median(voiced_vals)) if voiced_vals else float(
-                np.max(sp_rms_list) if sp_rms_list else amb_rms
+            speech_rms = (
+                float(np.median(voiced_vals))
+                if voiced_vals
+                else float(np.max(sp_rms_list) if sp_rms_list else amb_rms)
             )
             all_arr = (
                 np.frombuffer(b"".join(speech_frames), dtype=np.int16)
@@ -1150,7 +1521,11 @@ class VoiceManager:
             return cal_report
 
     def run_mic_test(
-        self, duration_seconds: float = 4.5, *, expected_text: str = ""
+        self,
+        duration_seconds: float = 4.5,
+        *,
+        expected_text: str = "",
+        save_recording: bool | None = None,
     ) -> dict[str, Any]:
         """Record a short standalone sample from the configured mic and return STT diagnostics."""
         with self._mic_test_lock:
@@ -1273,6 +1648,11 @@ class VoiceManager:
                 b"".join(frames),
                 vad_start_ms=v_start_ms,
                 vad_end_ms=v_end_ms,
+                save_diagnostic_wav=(
+                    bool(save_recording)
+                    if save_recording is not None
+                    else self._diagnostic_recording_consent
+                ),
             )
 
             t0 = time.perf_counter()
@@ -1285,6 +1665,19 @@ class VoiceManager:
             self._last_stt_escalated = bool(getattr(stt, "escalated", False))
             self._last_stt_logprob = getattr(stt, "avg_logprob", None)
             self._last_stt_no_speech_prob = getattr(stt, "no_speech_prob", None)
+            stt_uncertain = bool(getattr(stt, "uncertain", False))
+            transcript_candidates = list(getattr(stt, "transcript_candidates", []) or [])
+            audio_quality_ok = bool(getattr(stt, "audio_quality_ok", True))
+            reliability = (
+                "low"
+                if (not audio_quality_ok or stt.status != "ok")
+                else ("medium" if (stt_uncertain or transcript_candidates) else "high")
+            )
+            detected_lang = getattr(stt, "detected_language", None) or None
+            if stt.status == "ok":
+                self._last_detected_language = detected_lang or self._last_detected_language
+                self._last_language_confidence = getattr(stt, "language_confidence", None)
+                self._last_is_code_switched = bool(getattr(stt, "is_code_switched", False))
             if stt.status == "ok" and stt.text.strip():
                 self._last_transcript = stt.text.strip()
                 self._last_error = None
@@ -1292,6 +1685,56 @@ class VoiceManager:
                 self._last_error = stt.error
 
             transcript_text = stt.text.strip()
+            t_nlu0 = time.perf_counter()
+            preview: dict[str, Any] = {
+                "detected_language": detected_lang or self._last_detected_language,
+                "detected_intent": None,
+                "identified_target": None,
+                "parameters": {},
+                "planned_action": None,
+                "safe_to_execute": False,
+                "confirmation_required": False,
+                "uncertainty_reason": (
+                    "low_audio_quality"
+                    if not audio_quality_ok
+                    else (getattr(stt, "gate_reason", None) or None)
+                ),
+            }
+            if transcript_text and self._mic_test_preview_callback is not None:
+                try:
+                    cb_res = self._mic_test_preview_callback(
+                        transcript_text,
+                        {
+                            "detected_language": detected_lang,
+                            "is_code_switched": bool(getattr(stt, "is_code_switched", False)),
+                            "audio_quality_ok": audio_quality_ok,
+                            "reliability": reliability,
+                            "transcript_candidates": transcript_candidates,
+                        },
+                    )
+                    if isinstance(cb_res, dict):
+                        preview.update(cb_res)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Mic test NLU preview failed: %s", exc)
+            nlu_ms = round((time.perf_counter() - t_nlu0) * 1000.0, 1)
+            processing_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            self._last_turn_diagnostics["raw_transcript"] = (
+                getattr(stt, "raw_text", transcript_text) or transcript_text
+            )
+            self._last_turn_diagnostics["normalized_transcript"] = transcript_text
+            self._last_turn_diagnostics["detected_intent"] = preview.get("detected_intent")
+            self._last_turn_diagnostics["identified_target"] = preview.get("identified_target")
+            self._last_turn_diagnostics["planned_action"] = preview.get("planned_action")
+            self._last_turn_diagnostics["execution_result"] = (
+                "preview_not_executed" if transcript_text else None
+            )
+            self._last_turn_diagnostics["error_category"] = getattr(stt, "error_category", None)
+            self._last_turn_diagnostics["stage_latencies"] = {
+                "stt_ms": stt_ms,
+                "nlu_ms": nlu_ms,
+                "processing_ms": processing_ms,
+            }
             wer_val: float | None = None
             cer_val: float | None = None
             if expected_text.strip() and transcript_text:
@@ -1304,6 +1747,18 @@ class VoiceManager:
                 "expected_text": expected_text.strip() or None,
                 "wer": wer_val,
                 "cer": cer_val,
+                "detected_language": preview.get("detected_language"),
+                "reliability": reliability,
+                "uncertain": stt_uncertain,
+                "transcript_candidates": transcript_candidates,
+                "audio_quality_ok": audio_quality_ok,
+                "detected_intent": preview.get("detected_intent"),
+                "identified_target": preview.get("identified_target"),
+                "parameters": preview.get("parameters") or {},
+                "planned_action": preview.get("planned_action"),
+                "safe_to_execute": bool(preview.get("safe_to_execute", False)),
+                "confirmation_required": bool(preview.get("confirmation_required", False)),
+                "uncertainty_reason": preview.get("uncertainty_reason"),
                 "provider": stt.provider,
                 "stt_model": getattr(stt, "model", ""),
                 "escalated": self._last_stt_escalated,
@@ -1311,6 +1766,8 @@ class VoiceManager:
                 "no_speech_prob": self._last_stt_no_speech_prob,
                 "gate_reason": getattr(stt, "gate_reason", None),
                 "duration_ms": stt_ms,
+                "nlu_ms": nlu_ms,
+                "processing_ms": processing_ms,
                 "peak_rms": float(metrics["processed_peak"]),
                 "avg_rms": float(metrics["processed_rms"]),
                 "sample_rate": self._stream_samplerate,
@@ -1435,9 +1892,7 @@ class VoiceManager:
         """Release SPEAKING via serialized turn-checked state machine transition."""
         if self._loop is None or self._loop.is_closed():
             return
-        coro = self._state.finish_speaking(
-            target, expected_turn_id=expected_turn_id, reason=reason
-        )
+        coro = self._state.finish_speaking(target, expected_turn_id=expected_turn_id, reason=reason)
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1567,13 +2022,12 @@ class VoiceManager:
     ) -> bytes | None:
         """Capture one spoken command using Silero VAD / DSP endpointing with click rejection."""
         self._vad.reset()
-        detector = SpeechEndpointDetector(
-            self._vad, self._vad_config, seed_frames=seed_frames
-        )
+        detector = SpeechEndpointDetector(self._vad, self._vad_config, seed_frames=seed_frames)
         start_time = time.monotonic()
         self._last_utterance_window = None
         self._vad_listening = True
         self._is_recording_utterance = bool(seed_frames)
+        self._set_pipeline_stage("SPEECH_DETECTED" if seed_frames else "LISTENING")
         try:
             while not self._stop_event.is_set():
                 if self._mic_test_active:
@@ -1604,6 +2058,17 @@ class VoiceManager:
                     speech_threshold=self._speech_threshold,
                     ambient_rms=self._ambient_rms,
                 )
+                stage_upper = str(res.state).upper()
+                self._set_pipeline_stage(stage_upper)
+                if (
+                    not res.is_speech_active
+                    and stage_upper == "LISTENING"
+                    and rms < max(self._ambient_rms * 1.45, 220.0)
+                    and self._vad.last_prob < 0.2
+                ):
+                    # Slow idle noise-floor tracking keeps VAD threshold current across AC/fan drift
+                    self._ambient_rms = 0.985 * self._ambient_rms + 0.015 * float(rms)
+                    self._speech_threshold = max(self._ambient_rms * 2.2, 220.0)
                 self._is_recording_utterance = res.is_speech_active
                 if res.utterance_pcm is not None:
                     if res.vad_start_ts is not None and res.vad_end_ts is not None:
@@ -1797,6 +2262,10 @@ class VoiceManager:
             "actual_wpm": stream_handle.timings.get("actual_wpm") if stream_handle else None,
         }
         self._last_pipeline_metrics = metrics
+        merged_lat = dict(self._last_turn_diagnostics.get("stage_latencies") or {})
+        merged_lat.update({k: v for k, v in metrics.items() if v is not None})
+        self._last_turn_diagnostics["stage_latencies"] = merged_lat
+        self._set_pipeline_stage("LISTENING" if self._voice_mode == "continuous" else "IDLE")
         logger.info("Voice pipeline timings=%s", metrics)
         self._emit("pipeline.metrics", metrics)
         self._drain_post_tts_echo()
@@ -1817,6 +2286,7 @@ class VoiceManager:
                 self._emit("voice.status", self.status())
 
             if self._voice_mode == "wake_word":
+                self._set_pipeline_stage("IDLE")
                 self._vad_listening = not self._tts.is_speaking
                 if not self._tts.is_speaking and was_tts_speaking:
                     was_tts_speaking = False
@@ -1897,22 +2367,26 @@ class VoiceManager:
                 # Idle timeout expired -> return to wake-word mode
                 self._voice_mode = "wake_word"
                 self._wake_detector.reset()
+                self._set_pipeline_stage("IDLE")
                 self._emit("voice.timeout", {"timeout_seconds": self._conversation_timeout})
                 self._emit("voice.status", self.status())
                 continue
 
             t_speech_end = time.perf_counter()
+            self._set_pipeline_stage("TRANSCRIBING")
             self._transition_begin_processing_async(reason="stt.transcribing")
             hq_pcm = pcm_utterance
             if self._last_utterance_window is not None:
                 v_start, v_end, cap_t0 = self._last_utterance_window
                 native_frames = self._slice_native_frames(v_start, v_end + 0.04)
-                hq_pcm, _ = self._build_hq_pcm_from_native(
+                hq_pcm, live_metrics = self._build_hq_pcm_from_native(
                     native_frames,
                     pcm_utterance,
                     vad_start_ms=round((v_start - cap_t0) * 1000.0, 1),
                     vad_end_ms=round((v_end - cap_t0) * 1000.0, 1),
+                    save_diagnostic_wav=self._diagnostic_recording_consent,
                 )
+                self._last_audio_metrics = live_metrics
             stt = self._stt.transcribe_pcm(hq_pcm, self.SAMPLE_RATE)
             t_stt_done = time.perf_counter()
             self._last_stt_provider = stt.provider
@@ -1921,8 +2395,35 @@ class VoiceManager:
             self._last_stt_escalated = bool(getattr(stt, "escalated", False))
             self._last_stt_logprob = getattr(stt, "avg_logprob", None)
             self._last_stt_no_speech_prob = getattr(stt, "no_speech_prob", None)
+            self._last_stt_uncertain = bool(getattr(stt, "uncertain", False))
+            self._last_stt_candidates = list(getattr(stt, "transcript_candidates", []) or [])
+            self._last_stt_audio_quality_ok = bool(getattr(stt, "audio_quality_ok", True))
+            self._last_stt_error_category = getattr(stt, "error_category", None)
+            self._last_stt_reliability = (
+                "low"
+                if (not self._last_stt_audio_quality_ok or stt.status != "ok")
+                else (
+                    "medium" if (self._last_stt_uncertain or self._last_stt_candidates) else "high"
+                )
+            )
+            self._last_turn_diagnostics["raw_transcript"] = (
+                getattr(stt, "raw_text", "") or stt.text or ""
+            )
+            self._last_turn_diagnostics["normalized_transcript"] = stt.text or ""
+            self._last_turn_diagnostics["error_category"] = self._last_stt_error_category
+            self._last_turn_diagnostics["stage_latencies"] = {"stt_ms": self._last_stt_duration_ms}
+            if stt.status == "ok":
+                self._last_detected_language = (
+                    getattr(stt, "detected_language", None) or self._last_detected_language
+                )
+                self._last_language_confidence = getattr(stt, "language_confidence", None)
+                self._last_is_code_switched = bool(getattr(stt, "is_code_switched", False))
 
             if stt.status == "unknown_speech":
+                self._set_pipeline_stage("LISTENING")
+                self._transition_async(
+                    AssistantState.LISTENING, reason="stt.unknown_recover", force=True
+                )
                 continue
             if stt.status == "uncertain_speech":
                 self._emit(
@@ -1933,12 +2434,23 @@ class VoiceManager:
                         "model": getattr(stt, "model", ""),
                     },
                 )
+                self._set_pipeline_stage("RESPONDING")
                 self.speak_response(UNCERTAIN_REPEAT_PROMPT, wait=True)
                 self._drain_post_tts_echo()
+                self._set_pipeline_stage("LISTENING")
                 continue
             if stt.status in {"network_error", "error"}:
                 self._last_error = stt.error or "Speech recognition failed"
-                self._emit("voice.error", {"message": self._last_error})
+                err_cat = self._last_stt_error_category or stt.status
+                self._turn_totals["total"] += 1
+                self._turn_totals["failed"] += 1
+                if "timeout" in str(err_cat):
+                    self._turn_totals["timeout"] += 1
+                self._emit("voice.error", {"message": self._last_error, "error_category": err_cat})
+                self._set_pipeline_stage("LISTENING")
+                self._transition_async(
+                    AssistantState.LISTENING, reason="stt.error_recover", force=True
+                )
                 continue
 
             if stt.status == "ok":
@@ -1956,6 +2468,9 @@ class VoiceManager:
                     "model": getattr(stt, "model", ""),
                     "escalated": getattr(stt, "escalated", False),
                     "confidence": stt.confidence,
+                    "detected_language": getattr(stt, "detected_language", None),
+                    "language_confidence": getattr(stt, "language_confidence", None),
+                    "is_code_switched": bool(getattr(stt, "is_code_switched", False)),
                 },
             )
 
@@ -1972,6 +2487,7 @@ class VoiceManager:
                 self._drain_post_tts_echo()
                 continue
 
+            self._set_pipeline_stage("UNDERSTANDING")
             barge_frames = self._run_command_streamed(
                 transcript,
                 t_speech_end=t_speech_end,

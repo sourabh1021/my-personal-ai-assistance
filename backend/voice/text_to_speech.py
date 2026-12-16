@@ -16,6 +16,7 @@ import numpy as np
 import sounddevice as sd
 
 from voice.tts_providers import (
+    EdgeHindiTtsProvider,
     F5TtsProvider,
     ProviderStatusSnapshot,
     SapiPcmProvider,
@@ -38,12 +39,26 @@ def clean_text_for_speech(text: str) -> str:
     cleaned = text
     cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
+    # Shorten local file paths so raw directory trees are not read aloud
+    cleaned = re.sub(r"\b[A-Za-z]:\\(?:[^\s,;\"']+\\)+([^\s,;\"']+)", r"\1", cleaned)
+    cleaned = re.sub(r"/(?:Users|home|tmp|var|etc)/(?:[^\s,;\"']+/)*([^\s,;\"']+)", r"\1", cleaned)
     cleaned = re.sub(r"```[\s\S]*?```", " code example shown on screen ", cleaned)
     # Keep numbered lists ("1. Step" -> "1: Step") intact instead of splitting at "1."
     cleaned = re.sub(r"(^|\s)(\d+)\.\s+", r"\1\2: ", cleaned)
     cleaned = re.sub(r"^\s*[-+•*]\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"[`*_~#>|]", "", cleaned)
+    # Normalize typographic punctuation so F5-TTS pronounces quotes/dashes cleanly
+    cleaned = (
+        cleaned.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", ", ")
+        .replace("\u2014", ", ")
+        .replace("\u2026", "...")
+        .replace("\u00a0", " ")
+    )
     # Strip emojis & UTF-16 surrogates BEFORE UTF-8 roundtrip so F5-TTS never raises UnicodeError
     cleaned = re.sub(r"[\U00010000-\U0010FFFF\uD800-\uDFFF]", "", cleaned)
     cleaned = cleaned.encode("utf-8", errors="ignore").decode("utf-8")
@@ -52,11 +67,11 @@ def clean_text_for_speech(text: str) -> str:
 
 
 def split_into_speech_chunks(text: str) -> list[str]:
-    """Split text into natural sentence chunks for fast first-audio & clean interrupt."""
+    """Split text into natural sentence chunks including Hindi purna viram (।)."""
     cleaned = clean_text_for_speech(text)
     if not cleaned:
         return []
-    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    parts = re.split(r"(?<=[.!?।])\s+", cleaned)
     return [p.strip() for p in parts if p.strip()]
 
 
@@ -108,6 +123,7 @@ class _SpeechJob:
     done_event: threading.Event
     cancel_event: threading.Event
     sentence_queue: queue.Queue[str | None] | None = None
+    allow_loading_wait: bool = True
     interrupted: bool = False
     error: str | None = None
     timings: dict[str, Any] = field(default_factory=dict)
@@ -199,6 +215,7 @@ class TextToSpeechEngine:
         provider_manager: TtsProviderManager | None = None,
         vosk_model: Any = None,
         vosk_model_dir: Path | None = None,
+        defer_vosk_load: bool = False,
         on_start: Callable[[str], None] | None = None,
         on_word: Callable[[str, list[VisemeFrame]], None] | None = None,
         on_finish: Callable[[bool], None] | None = None,
@@ -216,6 +233,7 @@ class TextToSpeechEngine:
         self._audio_output_error: str | None = None
         self._vosk_model = vosk_model
         self._vosk_model_dir = vosk_model_dir
+        self._defer_vosk_load = defer_vosk_load
         self._on_start = on_start
         self._on_word = on_word
         self._on_finish = on_finish
@@ -248,9 +266,11 @@ class TextToSpeechEngine:
                 if enable_f5
                 else None
             )
+            hindi_provider = EdgeHindiTtsProvider() if enable_f5 else None
             self._provider_manager = TtsProviderManager(
                 primary=primary,
                 fallback=self._sapi_provider,
+                hindi_provider=hindi_provider,
                 preferred_provider=preferred_provider if enable_f5 else "sapi5",
                 on_status_change=on_provider_status,
             )
@@ -424,6 +444,7 @@ class TextToSpeechEngine:
         wait: bool = False,
         kind: str = "response",
         speech_id: str | None = None,
+        allow_loading_wait: bool | None = None,
     ) -> bool:
         """Queue text to speak (stops any older queued items to prevent overlap)."""
         chunks = split_into_speech_chunks(text)
@@ -442,6 +463,11 @@ class TextToSpeechEngine:
             sent_q.put(c)
         sent_q.put(None)
 
+        allow_wait = (
+            (kind != "startup_greeting")
+            if allow_loading_wait is None
+            else allow_loading_wait
+        )
         with self._job_lock:
             self._abort_event.clear()
             job = _SpeechJob(
@@ -451,6 +477,7 @@ class TextToSpeechEngine:
                 done_event=threading.Event(),
                 cancel_event=threading.Event(),
                 sentence_queue=sent_q,
+                allow_loading_wait=allow_wait,
                 timings={"queued_at": time.perf_counter()},
             )
             self._queue.put(job)
@@ -521,7 +548,11 @@ class TextToSpeechEngine:
         self._config_dirty = False
 
     def _prepare_chunk(
-        self, chunk: str, job_cancel: threading.Event
+        self,
+        chunk: str,
+        job_cancel: threading.Event,
+        *,
+        allow_loading_wait: bool = True,
     ) -> _PreparedChunk:
         t0 = time.perf_counter()
         res = self._provider_manager.synthesize_pcm(
@@ -529,6 +560,7 @@ class TextToSpeechEngine:
             rate=self._rate,
             volume=self._volume,
             cancel_event=job_cancel,
+            allow_loading_wait=allow_loading_wait,
         )
         visemes: list[VisemeFrame] = []
         if res.pcm_bytes and not job_cancel.is_set():
@@ -587,7 +619,11 @@ class TextToSpeechEngine:
             return _is_cancelled(), False
 
         # Synthesize and align Chunk 0 before entering SPEAKING so audio & mouth start together
-        prepared_first = self._prepare_chunk(first_chunk, combined_cancel)
+        prepared_first = self._prepare_chunk(
+            first_chunk,
+            combined_cancel,
+            allow_loading_wait=job.allow_loading_wait,
+        )
         if _is_cancelled():
             return True, False
 
@@ -652,7 +688,11 @@ class TextToSpeechEngine:
                             current_prep = next_fut.result()
                             next_fut = None
                         elif pending_text is not None:
-                            current_prep = self._prepare_chunk(pending_text, combined_cancel)
+                            current_prep = self._prepare_chunk(
+                                pending_text,
+                                combined_cancel,
+                                allow_loading_wait=job.allow_loading_wait,
+                            )
                             pending_text = None
 
                     if current_prep is None or _is_cancelled():
@@ -675,7 +715,11 @@ class TextToSpeechEngine:
                         next_text = pending_text
                         pending_text = None
                         next_fut = prefetch_pool.submit(
-                            self._prepare_chunk, next_text, combined_cancel
+                            lambda t=next_text: self._prepare_chunk(
+                                t,
+                                combined_cancel,
+                                allow_loading_wait=job.allow_loading_wait,
+                            )
                         )
 
                     pcm_bytes = current_prep.result.pcm_bytes
@@ -769,7 +813,11 @@ class TextToSpeechEngine:
                                     stream_eof = True
                                 else:
                                     next_fut = prefetch_pool.submit(
-                                        self._prepare_chunk, maybe_next, combined_cancel
+                                        lambda t=maybe_next: self._prepare_chunk(
+                                            t,
+                                            combined_cancel,
+                                            allow_loading_wait=job.allow_loading_wait,
+                                        )
                                     )
                             except queue.Empty:
                                 pass
@@ -897,8 +945,17 @@ class TextToSpeechEngine:
         if not self._available:
             return
 
-        # Load Vosk aligner lazily right after signaling ready so boot isn't blocked
-        self._load_vosk_if_configured()
+        # Initialize Hindi neural TTS & Vosk aligner in background so TTS loop starts immediately
+        def _bg_post_ready() -> None:
+            self._provider_manager.init_hindi_async()
+            if not self._defer_vosk_load:
+                self._load_vosk_if_configured()
+
+        threading.Thread(
+            target=_bg_post_ready,
+            name="jarvis-tts-bg-extras",
+            daemon=True,
+        ).start()
 
         try:
             while not self._stop_event.is_set():

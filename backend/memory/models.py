@@ -149,3 +149,183 @@ class VisualContextItemModel(Base):
     updated_at: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("(datetime('now'))")
     )
+
+
+class TaskModel(Base):
+    """Persistent Phase 10 task item."""
+
+    __tablename__ = "tasks"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    due_date: Mapped[str | None] = mapped_column(Text, nullable=True)
+    due_time: Mapped[str | None] = mapped_column(Text, nullable=True)
+    due_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    priority: Mapped[str] = mapped_column(Text, nullable=False, default="medium")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    category: Mapped[str] = mapped_column(Text, nullable=False, default="general")
+    tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    recurrence: Mapped[str] = mapped_column(Text, nullable=False, default="none")
+    recurrence_rule: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reminder_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    completed_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+
+
+class CalendarEventModel(Base):
+    """Internal calendar event with recurrence support."""
+
+    __tablename__ = "calendar_events"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    category: Mapped[str] = mapped_column(Text, nullable=False, default="general")
+    start_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    end_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    timezone_name: Mapped[str] = mapped_column(Text, nullable=False, default="local")
+    location: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    recurrence: Mapped[str] = mapped_column(Text, nullable=False, default="none")
+    recurrence_rule: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reminder_minutes_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="scheduled")
+    external_source: Mapped[str] = mapped_column(Text, nullable=False, default="internal")
+    created_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+
+
+class ReminderModel(Base):
+    """Persistent reminder record supporting restart recovery and recurrence."""
+
+    __tablename__ = "reminders"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    task_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    event_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("calendar_events.id", ondelete="SET NULL"), nullable=True
+    )
+    remind_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    timezone_name: Mapped[str] = mapped_column(Text, nullable=False, default="local")
+    recurrence: Mapped[str] = mapped_column(Text, nullable=False, default="none")
+    recurrence_rule: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="scheduled")
+    snoozed_until_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_triggered_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trigger_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    dedupe_key: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+
+
+class NoteModel(Base):
+    """Structured personal note with pinning, archival, tags, and FTS5 sync."""
+
+    __tablename__ = "notes"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(Text, nullable=False, default="general")
+    tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    pinned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    archived: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    linked_memory_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("memories.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+
+
+class FocusSessionModel(Base):
+    """Persistent study/Pomodoro focus timer session."""
+
+    __tablename__ = "focus_sessions"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject: Mapped[str] = mapped_column(Text, nullable=False, default="Focus Session")
+    task_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="pomodoro")
+    planned_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=25)
+    elapsed_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="running")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    started_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    last_resumed_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ended_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+
+
+class ProductivityPreferenceModel(Base):
+    """Structured productivity preferences (working hours, study slots, Pomodoro defaults)."""
+
+    __tablename__ = "productivity_preferences"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(Text, nullable=False, default="productivity")
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+
+
+class NotificationRecordModel(Base):
+    """Persistent deduplicated notification delivery history."""
+
+    __tablename__ = "notification_records"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_type: Mapped[str] = mapped_column(Text, nullable=False)
+    source_id: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    dedupe_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="unread")
+    spoken: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    delivered_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class EmailDraftModel(Base):
+    """Safe local email draft workflow (requires explicit confirmation to send)."""
+
+    __tablename__ = "email_drafts"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    recipient: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="draft")
+    created_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )
+    updated_at: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("(datetime('now'))")
+    )

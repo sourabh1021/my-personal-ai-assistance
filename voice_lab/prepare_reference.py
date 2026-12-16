@@ -31,7 +31,12 @@ def decode_mp3_to_float_mono(mp3_path: Path) -> tuple[np.ndarray, int]:
 
 
 def find_silence_regions(
-    audio: np.ndarray, sr: int, *, frame_ms: int = 20, thresh_db: float = -42.0, min_sil_ms: int = 220
+    audio: np.ndarray,
+    sr: int,
+    *,
+    frame_ms: int = 20,
+    thresh_db: float = -42.0,
+    min_sil_ms: int = 220,
 ) -> list[tuple[float, float]]:
     step = int(sr * frame_ms / 1000)
     thresh_lin = 10 ** (thresh_db / 20.0)
@@ -81,7 +86,10 @@ def main() -> None:
 
     # Build ~7–11s clean non-overlapping speech spans segmented cleanly at pause midpoints
     total_s = len(audio) / sr
-    cuts = [0.0] + [round((a + b) / 2.0, 3) for a, b in pauses if 0.5 < (a + b) / 2.0 < total_s - 0.5] + [round(total_s, 3)]
+    mid_cuts = [
+        round((a + b) / 2.0, 3) for a, b in pauses if 0.5 < (a + b) / 2.0 < total_s - 0.5
+    ]
+    cuts = [0.0, *mid_cuts, round(total_s, 3)]
     print("ALL_PAUSE_CUTS:", cuts)
 
     # Select 4 diverse excerpts spanning greetings, status, processing, and closing (~7-11s each)

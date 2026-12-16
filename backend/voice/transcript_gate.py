@@ -59,6 +59,28 @@ _SHORT_VALID_COMMANDS: frozenset[str] = frozenset(
         "jarvis",
         "screenshot",
         "battery",
+        "haan",
+        "nahi",
+        "ruko",
+        "kholo",
+        "band karo",
+        "rok do",
+        "chala do",
+        "aage",
+        "peeche",
+        "badhao",
+        "kam karo",
+        "suno",
+        "dikhao",
+        "batao",
+        "chala",
+        "हाँ",
+        "नहीं",
+        "रुको",
+        "खोलो",
+        "बंद करो",
+        "दिखाओ",
+        "बताओ",
     }
 )
 
@@ -69,6 +91,7 @@ _HALLUCINATION_EXACT: frozenset[str] = frozenset(
         "please subscribe",
         "subscribe to my channel",
         "subtitles by the amara org community",
+        "subtitles by amara org",
         "amara org",
         "you",
         "bye",
@@ -89,27 +112,39 @@ _HALLUCINATION_EXACT: frozenset[str] = frozenset(
 )
 
 
-def is_plausible_english_transcript(text: str) -> bool:
-    """Reject cross-script Whisper noise and foreign-script diacritic hallucinations."""
+def is_plausible_multilingual_transcript(text: str, *, allow_devanagari: bool = True) -> bool:
+    """Validate Latin, Devanagari, and mixed Latin+Devanagari transcripts while rejecting noise."""
     stripped = text.strip()
     if not stripped:
         return False
     letters = [ch for ch in stripped if ch.isalpha()]
     if not letters:
         return False
-    ascii_letters = sum(1 for ch in letters if ("a" <= ch.lower() <= "z"))
-    if (ascii_letters / len(letters)) < 0.78:
+    valid_letters = sum(
+        1
+        for ch in letters
+        if ("a" <= ch.lower() <= "z") or (allow_devanagari and "\u0900" <= ch <= "\u097f")
+    )
+    if (valid_letters / len(letters)) < 0.78:
         return False
     words = stripped.split()
-    has_non_ascii_letter = any(not ("a" <= ch.lower() <= "z") for ch in letters)
-    if has_non_ascii_letter and len(words) <= 3:
+    has_foreign_script = any(
+        not (("a" <= ch.lower() <= "z") or (allow_devanagari and "\u0900" <= ch <= "\u097f"))
+        for ch in letters
+    )
+    if has_foreign_script and len(words) <= 3:
         return False
-    norm = re.sub(r"[^a-z\s]", "", stripped.lower()).strip()
+    norm = re.sub(r"[^a-z\u0900-\u097f\s]", "", stripped.lower()).strip()
     if not norm:
         return False
     if norm in _HALLUCINATION_EXACT and norm not in _SHORT_VALID_COMMANDS:
         return False
     return True
+
+
+def is_plausible_english_transcript(text: str) -> bool:
+    """Reject cross-script Whisper noise and foreign-script diacritic hallucinations."""
+    return is_plausible_multilingual_transcript(text, allow_devanagari=False)
 
 
 def _normalize_words(text: str) -> list[str]:
@@ -147,6 +182,7 @@ class GateDecision:
     uncertain: bool
     raw_text: str
     cleaned_text: str
+    reliability: str = "high"  # high | medium | low
 
 
 class TranscriptQualityGate:
@@ -212,17 +248,36 @@ class TranscriptQualityGate:
 
         words = norm_phrase.split()
         is_allowlisted_short = norm_phrase in _SHORT_VALID_COMMANDS or (
-            len(words) <= 3 and words[0] in {"open", "play", "search", "find", "mute", "pause"}
+            len(words) <= 3
+            and words[0]
+            in {
+                "open",
+                "play",
+                "search",
+                "find",
+                "mute",
+                "pause",
+                "kholo",
+                "chalao",
+                "खोलो",
+                "चलाओ",
+            }
         )
 
-        # 1. Exact known Whisper hallucination / cross-script check
+        # 1. Known Whisper hallucination / cross-script check (allow Devanagari in auto/hi/hinglish)
         lang_code = language.split("-", 1)[0].lower()
-        if lang_code == "en" and not is_plausible_english_transcript(raw):
-            return self._reject("non_english_or_hallucination", raw, uncertain=True)
+        if lang_code == "en":
+            if not is_plausible_english_transcript(raw):
+                return self._reject("non_english_or_hallucination", raw, uncertain=True)
+        elif not is_plausible_multilingual_transcript(raw, allow_devanagari=True):
+            return self._reject("unsupported_script_or_hallucination", raw, uncertain=True)
 
         if norm_phrase in _HALLUCINATION_EXACT and not is_allowlisted_short:
             return self._reject("known_silence_hallucination", raw, uncertain=False)
-        if "indian english and conversational windows commands" in norm_phrase:
+        if (
+            "indian english and conversational windows commands" in norm_phrase
+            or "preserve technical terms" in norm_phrase
+        ):
             return self._reject("prompt_echo_hallucination", raw, uncertain=False)
 
         # 2. Check recent TTS speaker echo bleed
@@ -256,12 +311,27 @@ class TranscriptQualityGate:
             if not is_allowlisted_short:
                 return self._reject("weak_signal_low_confidence", raw, uncertain=True)
 
+        borderline = (
+            (avg_logprob is not None and avg_logprob < -0.78)
+            or (no_speech_prob is not None and no_speech_prob > 0.62)
+        )
+        if borderline:
+            reliability = "low"
+        elif (
+            (avg_logprob is not None and avg_logprob < -0.45)
+            or (no_speech_prob is not None and no_speech_prob > 0.48)
+        ):
+            reliability = "medium"
+        else:
+            reliability = "high"
+
         return GateDecision(
             accepted=True,
             reason="ok",
-            uncertain=False,
+            uncertain=borderline,
             raw_text=raw,
             cleaned_text=raw,
+            reliability=reliability,
         )
 
     def _reject(self, reason: str, raw: str, *, uncertain: bool) -> GateDecision:
@@ -273,4 +343,5 @@ class TranscriptQualityGate:
             uncertain=uncertain,
             raw_text=raw,
             cleaned_text="",
+            reliability="low",
         )

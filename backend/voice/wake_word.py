@@ -18,6 +18,7 @@ class VoskWakeWordDetector:
         wake_word: str = "jarvis",
         sample_rate: int = 16000,
         model_instance: Any = None,
+        defer_load: bool = False,
     ) -> None:
         self._model_dir = model_dir
         self._wake_word = wake_word.strip().lower() or "jarvis"
@@ -25,11 +26,20 @@ class VoskWakeWordDetector:
         self._model: Any = model_instance
         self._recognizer: Any = None
         self._init_error: str | None = None
+        self._load_attempted = False
 
-        if self._model is None:
-            self._load_model()
-        else:
+        if self._model is not None:
+            self._load_attempted = True
             self._init_recognizer()
+        elif not defer_load:
+            self.ensure_loaded()
+
+    def ensure_loaded(self) -> None:
+        """Load the Vosk grammar model once if deferred during startup."""
+        if self._load_attempted:
+            return
+        self._load_attempted = True
+        self._load_model()
 
     def _load_model(self) -> None:
         if not self._model_dir.exists() or not any(self._model_dir.iterdir()):

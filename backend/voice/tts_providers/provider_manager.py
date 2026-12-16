@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 
+from voice.multilingual_phonetics import devanagari_to_roman_hinglish, has_devanagari
 from voice.tts_providers.base import (
     BaseTtsProvider,
     ProviderState,
@@ -25,6 +26,7 @@ class TtsProviderManager:
         *,
         primary: BaseTtsProvider | None,
         fallback: BaseTtsProvider,
+        hindi_provider: BaseTtsProvider | None = None,
         preferred_provider: str = "f5_tts",
         startup_wait_seconds: float = 18.0,
         retry_cooldown_seconds: float = 30.0,
@@ -32,6 +34,7 @@ class TtsProviderManager:
     ) -> None:
         self._primary = primary
         self._fallback = fallback
+        self._hindi_provider = hindi_provider
         self._preferred = (
             preferred_provider if preferred_provider in {"f5_tts", "sapi5"} else "f5_tts"
         )
@@ -52,9 +55,15 @@ class TtsProviderManager:
             self._primary.initialize()
 
     def init_fallback_com_thread(self) -> None:
-        """Initialize COM-bound fallback provider on the TTS playback thread."""
+        """Initialize COM-bound fallback provider immediately."""
         self._fallback.initialize()
         self.emit_status()
+
+    def init_hindi_async(self) -> None:
+        """Initialize optional Hindi neural provider without blocking initial TTS readiness."""
+        if self._hindi_provider is not None:
+            self._hindi_provider.initialize()
+            self.emit_status()
 
     def emit_status(self) -> None:
         if self._on_status_change:
@@ -98,7 +107,13 @@ class TtsProviderManager:
     def is_any_available(self) -> bool:
         if self._primary is not None and (self._primary.is_ready() or self._primary.is_loading()):
             return True
+        if self._hindi_provider is not None and self._hindi_provider.is_ready():
+            return True
         return self._fallback.is_ready()
+
+    @property
+    def last_used_provider(self) -> str:
+        return self._last_used_provider
 
     def status_snapshot(self) -> ProviderStatusSnapshot:
         """Return honest live status—never reporting F5-TTS connected while fallen back."""
@@ -182,10 +197,45 @@ class TtsProviderManager:
         rate: int,
         volume: float,
         cancel_event: threading.Event | None = None,
+        allow_loading_wait: bool = True,
     ) -> SynthesisResult:
         """Synthesize using primary F5-TTS when active, seamlessly failing over to SAPI5."""
         if cancel_event is not None and cancel_event.is_set():
             return SynthesisResult(b"", 16000, self._last_used_provider, self._last_voice_label)
+
+        # Route Devanagari Hindi to Hindi neural TTS (never pass raw Devanagari to F5-TTS)
+        synth_text = text
+        if has_devanagari(text):
+            if self._hindi_provider is not None and self._hindi_provider.is_ready():
+                last_hi_exc: Exception | None = None
+                for attempt in range(2):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return SynthesisResult(
+                            b"", 16000, self._last_used_provider, self._last_voice_label
+                        )
+                    try:
+                        res = self._hindi_provider.synthesize_pcm(
+                            text,
+                            rate=rate,
+                            volume=volume,
+                            cancel_event=cancel_event,
+                        )
+                        self._last_used_provider = res.provider_id
+                        self._last_voice_label = res.voice_label
+                        self.emit_status()
+                        return res
+                    except Exception as exc:  # noqa: BLE001
+                        last_hi_exc = exc
+                        if attempt == 0:
+                            logger.warning(
+                                "Hindi neural TTS attempt 1 failed (%s); retrying once", exc
+                            )
+                            time.sleep(0.12)
+                logger.warning(
+                    "Hindi neural TTS failed after retry (%s); using phonetic fallback",
+                    last_hi_exc,
+                )
+            synth_text = devanagari_to_roman_hinglish(text)
 
         # Optional safe auto-retry of primary after cooldown if previously fallen back
         if (
@@ -203,6 +253,18 @@ class TtsProviderManager:
 
         if self._preferred == "f5_tts" and self._primary is not None:
             if self._primary.is_loading():
+                if not allow_loading_wait and self._fallback.is_ready():
+                    # Non-blocking fast path (e.g. <5s startup greeting while F5-TTS warms CUDA):
+                    # synthesize immediately via SAPI5 without stalling or marking F5-TTS failed.
+                    res = self._fallback.synthesize_pcm(
+                        synth_text,
+                        rate=rate,
+                        volume=volume,
+                        cancel_event=cancel_event,
+                    )
+                    self._last_used_provider = res.provider_id
+                    self._last_voice_label = res.voice_label
+                    return res
                 self._primary.wait_until_ready(self._startup_wait, cancel_event=cancel_event)
                 if cancel_event is not None and cancel_event.is_set():
                     return SynthesisResult(b"", 16000, "f5_tts", "JARVIS_SHAAN")
@@ -210,7 +272,7 @@ class TtsProviderManager:
             if self._primary.is_ready():
                 try:
                     res = self._primary.synthesize_pcm(
-                        text,
+                        synth_text,
                         rate=rate,
                         volume=volume,
                         cancel_event=cancel_event,
@@ -228,6 +290,16 @@ class TtsProviderManager:
                         exc,
                     )
                     self.emit_status()
+            elif not allow_loading_wait and self._fallback.is_ready():
+                res = self._fallback.synthesize_pcm(
+                    synth_text,
+                    rate=rate,
+                    volume=volume,
+                    cancel_event=cancel_event,
+                )
+                self._last_used_provider = res.provider_id
+                self._last_voice_label = res.voice_label
+                return res
             else:
                 self._fallback_error = (
                     getattr(self._primary, "last_error", None) or "F5-TTS worker unavailable"
@@ -239,7 +311,7 @@ class TtsProviderManager:
         # Fallback SAPI5 synthesis
         if self._fallback.is_ready():
             res = self._fallback.synthesize_pcm(
-                text,
+                synth_text,
                 rate=rate,
                 volume=volume,
                 cancel_event=cancel_event,
@@ -257,4 +329,6 @@ class TtsProviderManager:
     def shutdown(self) -> None:
         if self._primary is not None:
             self._primary.shutdown()
+        if self._hindi_provider is not None:
+            self._hindi_provider.shutdown()
         self._fallback.shutdown()

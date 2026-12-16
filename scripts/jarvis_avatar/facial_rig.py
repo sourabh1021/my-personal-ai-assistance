@@ -7,7 +7,7 @@ from typing import Any
 import bpy
 from bl_ext.blender_org.mpfb.services.locationservice import LocationService
 from bl_ext.blender_org.mpfb.services.targetservice import TargetService
-from mathutils import Euler, Matrix, Vector
+from mathutils import Euler, Vector
 from mathutils.kdtree import KDTree
 
 REQUIRED_VISEMES = [
@@ -132,7 +132,9 @@ def _sync_teeth_and_tongue_shapekeys(
 ) -> list[str]:
     """Create rigid anatomical jaw-pivot shape keys on lower teeth and tongue."""
     jaw_bone = rig.data.bones.get("jaw")
-    jaw_pivot = (rig.matrix_world @ jaw_bone.head_local) if jaw_bone else Vector((0.0, -0.055, 1.68))
+    jaw_pivot = (
+        (rig.matrix_world @ jaw_bone.head_local) if jaw_bone else Vector((0.0, -0.055, 1.68))
+    )
 
     # Measure front-most lower teeth distance from jaw pivot for exact radian calibration
     jaw_vg = teeth_obj.vertex_groups.get("jaw")
@@ -181,7 +183,7 @@ def _sync_teeth_and_tongue_shapekeys(
             v.co.z -= 0.0015
     teeth_obj.data.update()
 
-    # Compute tongue jaw weights (follow jaw bone + tongue body weights uniformly across tongue floor)
+    # Compute tongue jaw weights (follow jaw bone + tongue body weights across tongue floor)
     t_jaw_vg = tongue_obj.vertex_groups.get("jaw")
     t_jaw_idx = t_jaw_vg.index if t_jaw_vg else -1
     t_weights = {}
@@ -196,7 +198,7 @@ def _sync_teeth_and_tongue_shapekeys(
     jaw_driven_keys = ["jawOpen", "mouthOpen", *REQUIRED_VISEMES, *VISEME_ALIASES.keys()]
     created_teeth_keys: list[str] = []
 
-    # Calibrated anatomical jaw angles (radians around +X jaw condyle pivot -> swings lower teeth DOWN)
+    # Calibrated jaw angles (radians around +X jaw condyle pivot -> swings lower teeth DOWN)
     angle_overrides_deg = {
         "jawOpen": 13.5,
         "mouthOpen": 12.0,
@@ -246,10 +248,16 @@ def _sync_teeth_and_tongue_shapekeys(
         created_teeth_keys.append(kname)
 
     # Jaw side/forward & tongueOut
-    _add_jaw_rot_key(teeth_obj, "jawLeft", 0.0, yaw_z=0.07, weight_mask_fn=lambda i: lower_weights.get(i, 0.0))
-    _add_jaw_rot_key(teeth_obj, "jawRight", 0.0, yaw_z=-0.07, weight_mask_fn=lambda i: lower_weights.get(i, 0.0))
-    _add_jaw_rot_key(teeth_obj, "jawForward", 0.0, slide_y=-0.007, weight_mask_fn=lambda i: lower_weights.get(i, 0.0))
-    _add_jaw_rot_key(tongue_obj, "tongueOut", 0.08, slide_y=-0.018, weight_mask_fn=lambda i: t_weights.get(i, 0.0))
+    def _lower_mask(i: int) -> float:
+        return lower_weights.get(i, 0.0)
+
+    def _tongue_mask(i: int) -> float:
+        return t_weights.get(i, 0.0)
+
+    _add_jaw_rot_key(teeth_obj, "jawLeft", 0.0, yaw_z=0.07, weight_mask_fn=_lower_mask)
+    _add_jaw_rot_key(teeth_obj, "jawRight", 0.0, yaw_z=-0.07, weight_mask_fn=_lower_mask)
+    _add_jaw_rot_key(teeth_obj, "jawForward", 0.0, slide_y=-0.007, weight_mask_fn=_lower_mask)
+    _add_jaw_rot_key(tongue_obj, "tongueOut", 0.08, slide_y=-0.018, weight_mask_fn=_tongue_mask)
 
     return created_teeth_keys
 
@@ -302,7 +310,9 @@ def apply_jarvis_facial_rig(
         "faceunits_count": len(faceunits_loaded),
         "visemes_count": len(visemes_loaded),
         "visemes": visemes_loaded,
-        "total_basemesh_shapekeys": len(basemesh.data.shape_keys.key_blocks) if basemesh.data.shape_keys else 0,
+        "total_basemesh_shapekeys": (
+            len(basemesh.data.shape_keys.key_blocks) if basemesh.data.shape_keys else 0
+        ),
         "eyebrow_shapekeys": brow_keys,
         "eyelash_shapekeys": lash_keys,
         "teeth_tongue_synced_keys": len(teeth_keys),

@@ -17,6 +17,8 @@ const jarvisDesktopApi = {
     ipcRenderer.invoke("backend:status"),
   restartBackend: (): Promise<BackendLifecycleStatus> =>
     ipcRenderer.invoke("backend:restart"),
+  showNotification: (title: string, body: string): Promise<boolean> =>
+    ipcRenderer.invoke("notification:show", { title, body }),
   onBackendStatus: (callback: (status: BackendLifecycleStatus) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, status: BackendLifecycleStatus) => {
       callback(status);

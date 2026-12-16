@@ -100,6 +100,21 @@ class VisionProvider:
     def is_configured(self) -> bool:
         return bool(self._api_key) and self._client is not None
 
+    def configure_api_key(self, api_key: str) -> None:
+        """Update the Groq Vision API key at runtime."""
+        self._api_key = api_key.strip()
+        self._verified = False
+        if not self._api_key:
+            self._client = None
+            self._status_note = "GROQ_API_KEY not configured."
+            return
+        self._client = (
+            self._client_factory(api_key=self._api_key, timeout=self._timeout)
+            if self._client_factory is not None
+            else Groq(api_key=self._api_key, timeout=self._timeout)
+        )
+        self._status_note = ""
+
     def status(self) -> VisionProviderStatus:
         return VisionProviderStatus(
             configured=self.is_configured,

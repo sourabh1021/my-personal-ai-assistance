@@ -24,7 +24,9 @@ import { ConversationsPage } from "./pages/ConversationsPage";
 import { AutomationPage } from "./pages/AutomationPage";
 import { FileManagerPage } from "./pages/FileManagerPage";
 import { MemoryPage } from "./pages/MemoryPage";
+import { ProductivityPage } from "./pages/ProductivityPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SystemMonitorPage } from "./pages/SystemMonitorPage";
 import { VisionPage } from "./pages/VisionPage";
 import {
   clearActiveConversation,
@@ -57,18 +59,18 @@ import type {
 const PHASE_MAP: Record<
   Exclude<
     NavPageId,
-    "home" | "conversations" | "memory" | "automation" | "files" | "vision" | "settings"
+    | "home"
+    | "conversations"
+    | "memory"
+    | "automation"
+    | "files"
+    | "vision"
+    | "productivity"
+    | "monitor"
+    | "settings"
   >,
   { phase: string; summary: string }
 > = {
-  productivity: {
-    phase: "Phase 10",
-    summary: "Notes, prioritized tasks, persistent reminders, and email draft approvals.",
-  },
-  monitor: {
-    phase: "Phase 10+",
-    summary: "Live CPU, RAM, disk, battery, volume, brightness, and audit telemetry.",
-  },
   about: {
     phase: "Phase 1 & 12",
     summary: "JARVIS AI 3.0 system architecture, version info, and diagnostics.",
@@ -108,6 +110,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [avatarMode, setAvatarMode] = useState<"3d" | "2d">("3d");
   const [avatarFullscreen, setAvatarFullscreen] = useState(false);
+  const [productivityRevision, setProductivityRevision] = useState(0);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [thinkingHint, setThinkingHint] = useState(false);
   const [avatarReady, setAvatarReady] = useState(false);
@@ -152,8 +155,13 @@ export function App() {
 
   const wsRef = useRef<JarvisWebSocket | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const wasWsDisconnectedRef = useRef(false);
+  const loadingStateRef = useRef(false);
 
   async function loadBackendState() {
+    if (loadingStateRef.current) return;
+    loadingStateRef.current = true;
     try {
       const [healthData, convData, settingsData, voiceData] = await Promise.all([
         fetchHealth(),
@@ -173,6 +181,8 @@ export function App() {
       setVoiceStatus(null);
       setAssistantState("offline");
       setError(err instanceof Error ? err.message : "Backend offline");
+    } finally {
+      loadingStateRef.current = false;
     }
   }
 
@@ -202,6 +212,22 @@ export function App() {
           setMessages([]);
         } else if (event.type === "voice.status") {
           setVoiceStatus(event.payload as unknown as VoiceStatus);
+        } else if (event.type === "language.updated") {
+          const detected = event.payload.detected_language as string | undefined;
+          const responseLang = event.payload.response_language as string | undefined;
+          const pref = event.payload.language_preference as PublicSettings["language_preference"];
+          const codeSwitched = event.payload.is_code_switched as boolean | undefined;
+          setSettings((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...(pref ? { language_preference: pref } : {}),
+                  ...(detected ? { detected_input_language: detected } : {}),
+                  ...(responseLang ? { current_response_language: responseLang } : {}),
+                  ...(codeSwitched !== undefined ? { is_code_switched: codeSwitched } : {}),
+                }
+              : prev
+          );
         } else if (event.type === "voice.error") {
           const msg = event.payload.message as string | undefined;
           if (msg) setError(msg);
@@ -269,13 +295,43 @@ export function App() {
             sourceTitle: String(event.payload.source_title ?? ""),
             toolName: (event.payload.tool_name as string | null) ?? null,
           });
+        } else if (event.type.startsWith("productivity.")) {
+          setProductivityRevision((v) => v + 1);
+          if (event.type === "productivity.notification") {
+            const notif = event.payload.notification as
+              | { id?: string; title?: string; body?: string; desktop_toast?: boolean }
+              | undefined;
+            if (
+              notif?.id &&
+              notif.desktop_toast !== false &&
+              !seenNotifIdsRef.current.has(notif.id)
+            ) {
+              if (seenNotifIdsRef.current.size > 250) {
+                seenNotifIdsRef.current.clear();
+              }
+              seenNotifIdsRef.current.add(notif.id);
+              const showPromise = window.jarvisDesktop?.showNotification?.(
+                String(notif.title || "JARVIS"),
+                String(notif.body || "")
+              );
+              if (showPromise) {
+                void showPromise.catch(() => {
+                  // Ignore desktop toast permission/runtime errors gracefully
+                });
+              }
+            }
+          }
         }
       },
       (status) => {
         setWsStatus(status);
         if (status === "connected") {
-          void loadBackendState();
+          if (wasWsDisconnectedRef.current) {
+            wasWsDisconnectedRef.current = false;
+            void loadBackendState();
+          }
         } else if (status === "disconnected") {
+          wasWsDisconnectedRef.current = true;
           setAssistantState("offline");
         }
       }
@@ -431,12 +487,27 @@ export function App() {
   const providerStillLoading =
     backendHttpReady && (!voiceStatus || voiceStatus.tts_provider_status === "loading");
 
-  // Ensure WebGL delay or temporary tab switch never blocks the automatic startup greeting forever
+  // Poll briefly while backend is starting up so startup greeting runs within <5s
+  useEffect(() => {
+    if (backendHttpReady) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (!cancelled) {
+        void loadBackendState();
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [backendHttpReady]);
+
+  // Give 3D WebGL avatar 2.2s to mount for synchronized hand gesture & lip-sync before fallback
   useEffect(() => {
     if (!backendHttpReady || avatarReady || avatarMode === "2d") return;
     const fallbackTimer = window.setTimeout(() => {
       setAvatarReadyFallback(true);
-    }, 5500);
+    }, 2200);
     return () => window.clearTimeout(fallbackTimer);
   }, [avatarMode, avatarReady, backendHttpReady]);
 
@@ -468,7 +539,7 @@ export function App() {
       settings?.auto_startup_greeting === false ||
       !voiceStatus ||
       !voiceStatus.tts_ready ||
-      voiceStatus.tts_provider_status === "loading" ||
+      (voiceStatus.tts_provider_status === "loading" && !voiceStatus.audio_output_ready) ||
       voiceStatus.active ||
       sending
     ) {
@@ -918,6 +989,13 @@ export function App() {
             <FileManagerPage />
           ) : activePage === "vision" ? (
             <VisionPage backendConnected={backendConnected} />
+          ) : activePage === "productivity" ? (
+            <ProductivityPage
+              backendConnected={backendConnected}
+              refreshSignal={productivityRevision}
+            />
+          ) : activePage === "monitor" ? (
+            <SystemMonitorPage backendConnected={backendConnected} />
           ) : activePage === "settings" ? (
             <SettingsPage
               settings={settings}
@@ -933,7 +1011,7 @@ export function App() {
                   {PHASE_MAP[activePage].phase}
                 </span>
                 <h2 className="mt-3 text-xl font-semibold capitalize text-slate-100">
-                  {activePage === "monitor" ? "System Monitor" : activePage}
+                  {activePage}
                 </h2>
                 <p className="mt-2 max-w-2xl text-sm text-slate-400">
                   {PHASE_MAP[activePage].summary}

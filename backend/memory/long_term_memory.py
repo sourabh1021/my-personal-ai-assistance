@@ -57,12 +57,77 @@ STOPWORDS = {
     "of",
     "and",
     "or",
+    "kya",
+    "hai",
+    "hain",
+    "hoon",
+    "mera",
+    "meri",
+    "mere",
+    "tum",
+    "tumhara",
+    "aap",
+    "aapka",
+    "ko",
+    "ka",
+    "ki",
+    "ke",
+    "mein",
+    "par",
+    "pe",
+    "se",
+    "aur",
+    "yaad",
+    "rakho",
+    "batao",
+    "क्या",
+    "है",
+    "हैं",
+    "हूँ",
+    "मेरा",
+    "मेरी",
+    "मेरे",
+    "को",
+    "का",
+    "की",
+    "के",
+    "में",
+    "पर",
+    "से",
+    "और",
+    "याद",
+    "रखो",
+    "बताओ",
+}
+
+_CROSS_LINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "naam": ("name",),
+    "नाम": ("name",),
+    "name": ("naam", "नाम"),
+    "shehar": ("city", "live"),
+    "shahar": ("city", "live"),
+    "शहर": ("city", "live"),
+    "city": ("shehar", "शहर"),
+    "kaam": ("work", "job", "project"),
+    "काम": ("work", "job", "project"),
+    "bhasha": ("language",),
+    "भाषा": ("language",),
+    "language": ("bhasha", "भाषा"),
+    "pasand": ("prefer", "favorite", "like"),
+    "pasandida": ("prefer", "favorite", "like"),
+    "पसंद": ("prefer", "favorite", "like"),
+    "पसंदीदा": ("prefer", "favorite", "like"),
+    "favorite": ("pasand", "pasandida"),
+    "प्रोजेक्ट": ("project",),
+    "ईमेल": ("email",),
+    "janmdin": ("birthday",),
+    "जन्मदिन": ("birthday",),
 }
 
 
 def extract_keywords(text: str) -> str:
-    """Extract normalized search keywords from text."""
-    tokens = re.findall(r"[a-zA-Z0-9._-]+", text.lower())
+    """Extract normalized multilingual search keywords (Latin + Devanagari) from text."""
+    tokens = re.findall(r"[a-zA-Z0-9\u0900-\u097F._-]+", text.lower())
     unique: list[str] = []
     for tok in tokens:
         if len(tok) >= 2 and tok not in STOPWORDS and tok not in unique:
@@ -180,9 +245,17 @@ class LongTermMemory:
         if not cleaned:
             return await self.list_memories(category=category, limit=limit)
 
-        tokens = re.findall(r"[a-zA-Z0-9._-]+", cleaned.lower())
+        tokens = re.findall(r"[a-zA-Z0-9\u0900-\u097F._-]+", cleaned.lower())
         meaningful = [t for t in tokens if len(t) >= 2 and t not in STOPWORDS]
-        search_terms = meaningful or tokens
+        base_terms = meaningful or tokens
+        expanded_terms: list[str] = []
+        for term in base_terms:
+            if term not in expanded_terms:
+                expanded_terms.append(term)
+            for syn in _CROSS_LINGUAL_SYNONYMS.get(term, ()):
+                if syn not in expanded_terms:
+                    expanded_terms.append(syn)
+        search_terms = expanded_terms
 
         matched_ids: list[int] = []
         if search_terms:

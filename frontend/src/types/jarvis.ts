@@ -43,6 +43,8 @@ export interface HealthResponse {
   timestamp: string;
 }
 
+export type LanguagePreference = "auto" | "en" | "hi" | "hinglish";
+
 export interface VoiceStatus {
   active: boolean;
   voice_mode: "off" | "wake_word" | "continuous";
@@ -65,7 +67,7 @@ export interface VoiceStatus {
   tts_rate: number;
   tts_volume: number;
   tts_voice: string;
-  tts_provider?: "f5_tts" | "sapi5" | "pyttsx3" | "none";
+  tts_provider?: "f5_tts" | "edge_hindi" | "sapi5" | "pyttsx3" | "none";
   tts_provider_preferred?: "f5_tts" | "sapi5";
   tts_voice_profile?: string;
   tts_provider_status?: "connected" | "loading" | "fallback_active" | "error" | "unavailable";
@@ -77,6 +79,11 @@ export interface VoiceStatus {
   audio_output_ready?: boolean;
   startup_phase?: string;
   auto_startup_greeting?: boolean;
+  stt_provider?: string;
+  language_mode?: LanguagePreference;
+  detected_input_language?: string;
+  current_response_language?: string;
+  is_code_switched?: boolean;
 }
 
 export interface StartupMilestone {
@@ -144,6 +151,33 @@ export interface VoiceDiagnostics {
   output_device_name: string;
   audio_output_ready: boolean;
   diagnostic_audio_ready?: boolean;
+  diagnostic_recording_consent?: boolean;
+  host_api?: string;
+  low_latency_ms?: number | null;
+  mic_health?: string;
+  dead_channels?: number[];
+  channel_dc_offsets?: number[];
+  phase_status?: string;
+  pipeline_stage?: string;
+  detected_intent?: string | null;
+  identified_target?: string | null;
+  planned_action?: string | null;
+  execution_result?: string | null;
+  raw_transcript?: string | null;
+  normalized_transcript?: string | null;
+  error_category?: string | null;
+  stage_latencies?: Record<string, number>;
+  latency_summary?: {
+    sample_count: number;
+    total_turns: number;
+    failure_rate: number;
+    timeout_rate: number;
+    percentiles: Record<string, { p50?: number | null; p90?: number | null; p95?: number | null }>;
+  };
+  stt_reliability?: string;
+  transcript_candidates?: string[];
+  detected_input_language?: string;
+  current_response_language?: string;
   raw_rms?: number;
   raw_peak?: number;
   processed_rms?: number;
@@ -165,6 +199,18 @@ export interface MicTestResult {
   expected_text?: string | null;
   wer?: number | null;
   cer?: number | null;
+  detected_language?: string | null;
+  reliability?: string;
+  uncertain?: boolean;
+  transcript_candidates?: string[];
+  audio_quality_ok?: boolean;
+  detected_intent?: string | null;
+  identified_target?: string | null;
+  parameters?: Record<string, unknown>;
+  planned_action?: string | null;
+  safe_to_execute?: boolean;
+  confirmation_required?: boolean;
+  uncertainty_reason?: string | null;
   provider: string;
   stt_model?: string;
   escalated?: boolean;
@@ -172,6 +218,8 @@ export interface MicTestResult {
   no_speech_prob?: number | null;
   gate_reason?: string | null;
   duration_ms: number;
+  nlu_ms?: number;
+  processing_ms?: number;
   peak_rms: number;
   avg_rms: number;
   sample_rate: number;
@@ -198,6 +246,8 @@ export interface AudioDevice {
   channels: number;
   default_samplerate: number;
   is_default: boolean;
+  host_api?: string;
+  low_latency_ms?: number | null;
 }
 
 export interface TtsVoiceInfo {
@@ -347,6 +397,12 @@ export interface PublicSettings {
   stt_secondary_model?: string;
   custom_vocabulary?: string[];
   default_vocabulary?: string[];
+  language_preference?: LanguagePreference;
+  detected_input_language?: string;
+  current_response_language?: string;
+  is_code_switched?: boolean;
+  active_stt_provider?: string;
+  active_tts_provider?: string;
 }
 
 export interface VerifyAiResponse {
@@ -383,6 +439,7 @@ export interface JarvisDesktopBridge {
   isWindowMaximized: () => Promise<boolean>;
   getBackendStatus: () => Promise<BackendLifecycleStatus>;
   restartBackend: () => Promise<BackendLifecycleStatus>;
+  showNotification?: (title: string, body: string) => Promise<boolean>;
   onBackendStatus: (cb: (status: BackendLifecycleStatus) => void) => () => void;
   onMaximizeChange: (cb: (isMaximized: boolean) => void) => () => void;
 }
@@ -762,6 +819,240 @@ export interface VisualCompareResponse {
 export interface VisualSaveMemoryResponse {
   item: VisualContextItem;
   memory: MemoryItem;
+}
+
+export interface SystemProcessWindow {
+  hwnd: number;
+  pid: number;
+  process_name: string;
+  title: string;
+  is_foreground: boolean;
+}
+
+export interface SystemOverviewResponse {
+  volume: {
+    supported: boolean;
+    volume_percent: number | null;
+    muted: boolean | null;
+    error: string | null;
+  };
+  brightness: {
+    supported: boolean;
+    brightness_percent: number | null;
+    displays: Array<Record<string, unknown>>;
+    error: string | null;
+  };
+  battery: {
+    present: boolean;
+    percent: number | null;
+    charging: boolean | null;
+    ac_connected: boolean | null;
+    minutes_remaining: number | null;
+    low_battery_warning: boolean | null;
+    health_percent: number | null;
+    error: string | null;
+  };
+  wifi: {
+    supported: boolean;
+    connected: boolean;
+    state: string | null;
+    ssid: string | null;
+    interface_name: string | null;
+    error: string | null;
+  };
+  bluetooth: {
+    supported: boolean;
+    enabled: boolean | null;
+    state: string | null;
+    devices: Array<Record<string, unknown>>;
+    connected_devices: Array<Record<string, unknown>>;
+    error: string | null;
+  };
+  system_info: {
+    cpu_percent?: number;
+    cpu_cores_logical?: number;
+    ram_percent?: number;
+    ram_used_gb?: number;
+    ram_available_gb?: number;
+    ram_total_gb?: number;
+    disk_percent?: number;
+    disk_free_gb?: number;
+    disk_total_gb?: number;
+    gpu?: {
+      available: boolean;
+      name: string | null;
+      vram_total_mb?: number;
+      vram_used_mb?: number;
+      utilization_percent?: number;
+      temperature_c?: number;
+    };
+    os_version?: string;
+    uptime_hours?: number;
+    system_time?: string;
+    displays?: Array<{
+      index: number;
+      device: string;
+      primary: boolean;
+      width: number;
+      height: number;
+    }>;
+    network_up?: boolean;
+    error?: string;
+  };
+  active_application: SystemProcessWindow | null;
+}
+
+export interface ToolExecutionResponse {
+  success: boolean;
+  implemented: boolean;
+  message: string;
+  data: Record<string, unknown>;
+}
+
+export interface ProductivityTask {
+  id: string;
+  title: string;
+  description: string;
+  due_date: string | null;
+  due_time: string | null;
+  due_at_utc: string | null;
+  priority: "low" | "medium" | "high" | "urgent";
+  status: "pending" | "in_progress" | "completed" | "cancelled";
+  category: string;
+  tags: string[];
+  recurrence: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProductivityReminder {
+  id: string;
+  title: string;
+  message: string;
+  remind_at_utc: string;
+  timezone_name: string;
+  recurrence: string;
+  recurrence_rule: string;
+  status: string;
+  snoozed_until_utc: string | null;
+  trigger_count: number;
+}
+
+export interface ProductivityNote {
+  id: string;
+  title: string;
+  content: string;
+  category: string;
+  tags: string[];
+  pinned: boolean;
+  archived: boolean;
+  linked_memory_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProductivityCalendarEvent {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  start_at_utc: string;
+  end_at_utc: string;
+  location: string;
+  recurrence: string;
+  status: string;
+  external_source: string;
+  is_recurring_occurrence?: boolean;
+}
+
+export interface ProductivityFocusSession {
+  id: string;
+  subject: string;
+  task_id: string | null;
+  mode: "pomodoro" | "study" | "break" | "custom";
+  planned_minutes: number;
+  elapsed_seconds: number;
+  remaining_seconds: number;
+  progress_percent: number;
+  status: "running" | "paused" | "completed" | "cancelled";
+  notes: string;
+  started_at_utc: string;
+  ended_at_utc: string | null;
+}
+
+export interface ProductivityNotificationRecord {
+  id: string;
+  source_type: string;
+  source_id: string;
+  title: string;
+  body: string;
+  status: string;
+  delivered_at_utc: string;
+}
+
+export interface ProductivityEmailDraft {
+  id: string;
+  recipient: string;
+  subject: string;
+  body: string;
+  status: string;
+  updated_at: string;
+}
+
+export interface ProductivityOverviewResponse {
+  summary: {
+    today_tasks_count: number;
+    pending_tasks_count: number;
+    completed_tasks_count: number;
+    overdue_tasks_count: number;
+    upcoming_reminders_count: number;
+    today_events_count: number;
+    notes_count: number;
+    unread_notifications_count: number;
+  };
+  tasks: ProductivityTask[];
+  today_tasks: ProductivityTask[];
+  overdue_tasks: ProductivityTask[];
+  reminders: ProductivityReminder[];
+  notes: ProductivityNote[];
+  calendar_today: ProductivityCalendarEvent[];
+  calendar_week: ProductivityCalendarEvent[];
+  calendar_sync: {
+    external_calendar_connected: boolean;
+    provider: string;
+    message: string;
+  };
+  focus: {
+    active_session: ProductivityFocusSession | null;
+    history: ProductivityFocusSession[];
+    stats: {
+      days: number;
+      today_focus_minutes: number;
+      period_focus_minutes: number;
+      period_focus_hours: number;
+      completed_sessions: number;
+    };
+  };
+  notifications: ProductivityNotificationRecord[];
+  notification_preferences: {
+    enabled: boolean;
+    voice_announcements_enabled: boolean;
+    desktop_toasts_enabled: boolean;
+    deadline_lead_minutes: number;
+    auto_morning_briefing: boolean;
+  };
+  productivity_preferences: Record<string, unknown>;
+  email: {
+    integration: {
+      connected: boolean;
+      provider: string;
+      can_read_inbox: boolean;
+      can_send_directly: boolean;
+      message: string;
+    };
+    drafts: ProductivityEmailDraft[];
+  };
 }
 
 declare global {

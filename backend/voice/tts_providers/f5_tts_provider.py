@@ -9,17 +9,34 @@ import os
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from config import resolve_app_root
 from voice.tts_providers.base import BaseTtsProvider, SynthesisResult
 
 logger = logging.getLogger("jarvis.voice.f5")
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+PROJECT_ROOT = resolve_app_root()
+
+
+def _resolve_voice_lab_root() -> Path:
+    explicit = os.environ.get("JARVIS_VOICE_LAB_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    bundled = resolve_app_root() / "voice_lab"
+    if bundled.exists():
+        return bundled
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        user_vl = Path(local_app) / "JARVIS AI 3.0" / "voice_lab"
+        if user_vl.exists():
+            return user_vl
+    return bundled
 
 
 class F5TtsProvider(BaseTtsProvider):
@@ -38,12 +55,13 @@ class F5TtsProvider(BaseTtsProvider):
         startup_timeout_seconds: float = 90.0,
         infer_timeout_seconds: float = 30.0,
     ) -> None:
+        vl_root = _resolve_voice_lab_root()
         self._worker_python = worker_python or (
-            PROJECT_ROOT / "voice_lab" / ".venv" / "Scripts" / "python.exe"
+            vl_root / ".venv" / "Scripts" / "python.exe"
         )
-        self._worker_script = worker_script or (PROJECT_ROOT / "voice_lab" / "f5_worker.py")
+        self._worker_script = worker_script or (vl_root / "f5_worker.py")
         self._profile_path = profile_path or (
-            PROJECT_ROOT / "voice_lab" / "profiles" / "JARVIS_SHAAN.json"
+            vl_root / "profiles" / "JARVIS_SHAAN.json"
         )
         self._on_status_change = on_status_change
         self._startup_timeout = startup_timeout_seconds
@@ -71,6 +89,7 @@ class F5TtsProvider(BaseTtsProvider):
         self._vram_mb: float | None = None
         self._profile_name = "JARVIS_SHAAN"
         self._load_seconds: float | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=25)
 
     @property
     def last_error(self) -> str | None:
@@ -149,6 +168,9 @@ class F5TtsProvider(BaseTtsProvider):
             env = os.environ.copy()
             env["JARVIS_F5_PROFILE"] = str(self._profile_path)
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8:replace"
+            self._stderr_tail.clear()
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.Popen(
                 [str(self._worker_python), str(self._worker_script)],
@@ -260,8 +282,10 @@ class F5TtsProvider(BaseTtsProvider):
         try:
             for line in proc.stderr:
                 text = line.strip()
-                if text and logger.isEnabledFor(logging.DEBUG):
-                    logger.debug("[f5-worker] %s", text)
+                if text:
+                    self._stderr_tail.append(text)
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug("[f5-worker] %s", text)
         except Exception:  # noqa: BLE001
             pass
 
@@ -295,7 +319,11 @@ class F5TtsProvider(BaseTtsProvider):
         self._ready = False
         self._loading = False
         self._error = error_msg
-        logger.warning("F5-TTS provider failure: %s", error_msg)
+        tail = " | ".join(list(self._stderr_tail)[-5:])
+        if tail:
+            logger.warning("F5-TTS provider failure: %s (worker stderr: %s)", error_msg, tail)
+        else:
+            logger.warning("F5-TTS provider failure: %s", error_msg)
         self._ready_event.set()
         with self._resp_cond:
             self._resp_cond.notify_all()
@@ -350,7 +378,7 @@ class F5TtsProvider(BaseTtsProvider):
             safe_text = text.encode("utf-8", errors="ignore").decode("utf-8")
             payload = json.dumps(
                 {"id": req_id, "cmd": "synthesize", "text": safe_text, "speed": speed},
-                ensure_ascii=False,
+                ensure_ascii=True,
             )
             try:
                 proc.stdin.write(payload + "\n")

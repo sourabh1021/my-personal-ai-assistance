@@ -9,6 +9,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from api.deps import ContainerDep
 from container import AppContainer
+from runtime_checks import collect_runtime_checks
 
 router = APIRouter(tags=["system"])
 
@@ -48,6 +49,7 @@ async def health_check(container: ContainerDep) -> dict[str, object]:
             "voice_mode": str(voice_status["voice_mode"]),
         },
         "database_path": str(container.database.db_path),
+        "runtime_checks": collect_runtime_checks(container.settings),
         "timestamp": datetime.now(UTC).isoformat(),
     }
 

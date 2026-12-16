@@ -28,6 +28,8 @@ voice = [
     "sounddevice>=0.5.1",
     "numpy>=1.26.4",
     "vosk>=0.3.45",
+    "edge-tts>=7.0.0",
+    "miniaudio>=1.60",
 ]
 automation = [
     "pyautogui>=0.9.54",

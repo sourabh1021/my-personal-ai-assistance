@@ -227,3 +227,110 @@ def test_streaming_tts_pcm_terminates_cleanly_at_eof(monkeypatch) -> None:
         assert etypes[-1] == "voice.tts_finished"
     finally:
         engine.shutdown()
+
+
+def test_clean_text_for_speech_normalizes_punctuation_and_strips_surrogates() -> None:
+    from voice.text_to_speech import clean_text_for_speech
+
+    raw = "He said \u201cHello\u201d \u2014 it\u2019s great\u2026 bad\udc9dchar!"
+    cleaned = clean_text_for_speech(raw)
+    assert cleaned == 'He said "Hello" , it\'s great... badchar!'
+    # Must encode cleanly as strict UTF-8 without surrogates
+    assert cleaned.encode("utf-8")
+
+
+def test_f5_provider_writes_ascii_json_payload_and_utf8_env(tmp_path: Path) -> None:
+    import base64
+    import io
+    import json
+
+    class _FakeStdin(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.written_lines: list[str] = []
+
+        def write(self, s: str) -> int:
+            self.written_lines.append(s)
+            return len(s)
+
+        def flush(self) -> None:
+            return None
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdin()
+
+        def poll(self):
+            return None
+
+    prov = F5TtsProvider(
+        worker_python=tmp_path / "py.exe",
+        worker_script=tmp_path / "worker.py",
+        profile_path=tmp_path / "profile.json",
+    )
+    fake_proc = _FakeProc()
+    prov._proc = fake_proc  # type: ignore[assignment]
+    prov._ready = True
+
+    def _respond_soon() -> None:
+        time.sleep(0.02)
+        with prov._resp_cond:
+            prov._responses[1] = {
+                "type": "audio",
+                "id": 1,
+                "pcm_b64": base64.b64encode(b"\x01\x00" * 16).decode("ascii"),
+                "sample_rate": 16000,
+            }
+            prov._resp_cond.notify_all()
+
+    threading.Thread(target=_respond_soon, daemon=True).start()
+    res = prov.synthesize_pcm("Hello \u201cJarvis\u201d \u2014 test\udc9d", rate=145, volume=1.0)
+    assert res.provider_id == "f5_tts"
+    sent = fake_proc.stdin.written_lines[0].strip()
+    # Must be pure ASCII JSON so Windows cp1252 pipes can never produce surrogate bytes
+    sent.encode("ascii")
+    decoded = json.loads(sent)
+    assert decoded["text"] == "Hello \u201cJarvis\u201d \u2014 test"
+    prov.shutdown()
+
+
+def test_voice_manager_callbacks_safe_before_tts_initialized(tmp_path: Path) -> None:
+    from core.events import EventBus
+    from core.state_machine import AssistantStateMachine
+    from voice.voice_manager import VoiceManager
+
+    vm = object.__new__(VoiceManager)
+    from voice.startup_lifecycle import StartupLifecycleTracker
+
+    vm._startup = StartupLifecycleTracker()
+    vm._event_bus = EventBus()
+    vm._state = AssistantStateMachine(vm._event_bus)
+    vm._loop = None
+    # Must not raise "'VoiceManager' object has no attribute '_tts'"
+    vm._sync_provider_startup_milestone()
+    vm._handle_tts_provider_status(None)
+
+
+def test_provider_manager_fast_fallback_when_allow_loading_wait_false() -> None:
+    primary = _StubProvider("f5_tts", "JARVIS_SHAAN", ready=False, loading=True)
+    fallback = _StubProvider("sapi5", "Microsoft David", ready=True)
+    mgr = TtsProviderManager(
+        primary=primary,
+        fallback=fallback,
+        preferred_provider="f5_tts",
+        startup_wait_seconds=18.0,
+    )
+
+    t0 = time.perf_counter()
+    res = mgr.synthesize_pcm(
+        "Good morning! I am JARVIS.",
+        rate=155,
+        volume=1.0,
+        allow_loading_wait=False,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 500.0
+    assert res.provider_id == "sapi5"
+    assert fallback.calls == ["Good morning! I am JARVIS."]
+    # Primary stays cleanly in 'loading' state rather than being marked failed
+    assert mgr.status_snapshot().status == "loading"

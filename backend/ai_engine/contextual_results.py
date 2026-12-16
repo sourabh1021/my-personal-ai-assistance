@@ -41,19 +41,57 @@ _ORDINAL_WORDS: dict[str, int] = {
     "tenth": 10,
     "10th": 10,
     "ten": 10,
+    "pehla": 1,
+    "pehli": 1,
+    "pehle": 1,
+    "pahla": 1,
+    "pahli": 1,
+    "पहला": 1,
+    "पहली": 1,
+    "dusra": 2,
+    "dusri": 2,
+    "doosra": 2,
+    "doosri": 2,
+    "दूसरा": 2,
+    "दूसरी": 2,
+    "teesra": 3,
+    "teesri": 3,
+    "tisra": 3,
+    "tisri": 3,
+    "तीसरा": 3,
+    "तीसरी": 3,
+    "chautha": 4,
+    "chauthi": 4,
+    "चौथा": 4,
+    "चौथी": 4,
+    "panchva": 5,
+    "paanchva": 5,
+    "panchwa": 5,
+    "पांचवा": 5,
+    "पांचवां": 5,
 }
 
 _TYPE_HINT_MAP: dict[str, str] = {
     "file": "file",
     "files": "file",
+    "फाइल": "file",
+    "फ़ाइल": "file",
     "resume": "file",
     "document": "document",
     "doc": "document",
     "pdf": "document",
+    "दस्तावेज": "document",
+    "दस्तावेज़": "document",
     "folder": "folder",
     "directory": "folder",
+    "फोल्डर": "folder",
+    "फ़ोल्डर": "folder",
     "video": "youtube",
+    "वीडियो": "youtube",
     "song": "youtube",
+    "gaana": "youtube",
+    "gana": "youtube",
+    "गाना": "youtube",
     "track": "youtube",
     "app": "application",
     "application": "application",
@@ -114,10 +152,60 @@ class SelectionResolution:
 
 
 def parse_ordinal_selection(text: str) -> OrdinalReference | None:
-    """Parse ordinal or positional follow-up references cleanly without matching platform names."""
-    cleaned = re.sub(r"\s+", " ", text.strip().rstrip(".!?")).lower()
+    """Parse English, Hindi, or Hinglish ordinal/positional follow-up references cleanly."""
+    cleaned = re.sub(r"\s+", " ", text.strip().rstrip(".!?।")).lower()
     if not cleaned:
         return None
+
+    # Hindi/Hinglish suffix-verb form: "dusri file kholo", "pehla video chalao"
+    if m_hi := re.match(
+        r"^(.+?)\s+(kholo|khol|chalao|chala|dikhao|dikha|bajao|select karo|open karo|play karo|"
+        r"खोलो|चलाओ|दिखाओ|बजाओ)(?:\s+karo)?$",
+        cleaned,
+    ):
+        hi_tail = m_hi.group(1).strip()
+        hi_verb_raw = m_hi.group(2)
+        hi_verb = (
+            "play"
+            if hi_verb_raw in {"chalao", "chala", "bajao", "play karo", "चलाओ", "बजाओ"}
+            else "open"
+        )
+        hi_tail = re.sub(r"\s+(?:wala|wali|wale|number|result|वाला|वाली|वाले)$", "", hi_tail).strip()
+        hi_tokens = hi_tail.split()
+        if 1 <= len(hi_tokens) <= 3:
+            if hi_tokens[0] in {"pichhla", "pichla", "पिछला"} and (
+                len(hi_tokens) == 1 or hi_tokens[1] in {"result", "item", "नतीजा"}
+            ):
+                return OrdinalReference(
+                    position=1,
+                    is_previous_result=True,
+                    preferred_type=None,
+                    action_verb=hi_verb,
+                )
+            pos_hi: int | None = None
+            last_hi = False
+            if hi_tokens[0] in {"aakhri", "akhri", "last", "आखिरी", "अंतिम"}:
+                last_hi = True
+            elif hi_tokens[0] in _ORDINAL_WORDS:
+                pos_hi = _ORDINAL_WORDS[hi_tokens[0]]
+            elif hi_tokens[0].isdigit() and 1 <= int(hi_tokens[0]) <= 50:
+                pos_hi = int(hi_tokens[0])
+            if pos_hi is not None or last_hi:
+                pref_hi: str | None = None
+                for t in hi_tokens[1:]:
+                    if t in _TYPE_HINT_MAP:
+                        pref_hi = _TYPE_HINT_MAP[t]
+                if (
+                    len(hi_tokens) == 1
+                    or pref_hi is not None
+                    or hi_tokens[1] in {"result", "option", "item", "number"}
+                ):
+                    return OrdinalReference(
+                        position=pos_hi,
+                        is_last=last_hi,
+                        preferred_type=pref_hi,
+                        action_verb=hi_verb,
+                    )
 
     open_containing = False
     if m_rev := re.match(

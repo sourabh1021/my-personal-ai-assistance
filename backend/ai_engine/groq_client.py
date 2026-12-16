@@ -1,6 +1,9 @@
 """Official Groq Python SDK wrapper with live model verification and error handling."""
 
+import asyncio
 import logging
+import random
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,16 +35,28 @@ _NO_TOOLS_GUARD = (
 )
 
 
+def _extract_error_code(exc: Exception) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err_obj = body.get("error")
+        if isinstance(err_obj, dict):
+            return str(err_obj.get("code") or "").lower()
+    return ""
+
+
 def _is_tool_or_format_error(exc: Exception) -> bool:
     """Return True when Groq rejects an unexpected Harmony tool-call or JSON-mode response."""
     msg = str(exc).lower()
+    body_code = _extract_error_code(exc)
     if any(
-        needle in msg
+        needle in msg or needle in body_code
         for needle in (
             "tool choice is none",
             "called a tool",
             "tool_use_failed",
             "json_validate_failed",
+            "failed to generate json",
+            "failed to validate json",
         )
     ):
         return True
@@ -141,6 +156,7 @@ class GroqClient:
         self._unavailable_models: set[str] = set()
         self._last_model_error: str | None = None
         self._migration_notices: list[str] = list(migration_notices)
+        self._rate_limited_until: dict[str, tuple[float, bool]] = {}
 
     @property
     def is_configured(self) -> bool:
@@ -210,6 +226,15 @@ class GroqClient:
         if migration_notices is not None:
             self._migration_notices = list(migration_notices)
 
+    def configure_api_key(self, api_key: str) -> None:
+        """Update the Groq API key at runtime and reset client/verification state."""
+        cleaned = api_key.strip()
+        self._api_key = cleaned
+        self._client = None
+        self._last_model_error = None
+        self._last_verification = None
+        self._rate_limited_until.clear()
+
     def _record_model_fallback(
         self,
         failed_model: str,
@@ -235,12 +260,48 @@ class GroqClient:
             message=reason,
         )
 
+    def _parse_rate_limit(self, exc: Exception) -> tuple[float, bool]:
+        """Extract Retry-After delay (seconds) and whether daily RPD/TPD quota is exhausted."""
+        msg = str(exc).lower()
+        is_daily = any(
+            m in msg
+            for m in ("tokens per day", "requests per day", "tpd", "rpd", "daily limit")
+        )
+        retry_after = 0.0
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+        if headers is not None:
+            raw_ra = headers.get("retry-after") or headers.get("x-ratelimit-reset-requests")
+            if raw_ra is not None:
+                try:
+                    retry_after = float(str(raw_ra).rstrip("s").strip())
+                except ValueError:
+                    retry_after = 0.0
+        if is_daily or retry_after > 30.0:
+            cooldown = min(max(retry_after, 600.0), 3600.0)
+            return cooldown, True
+        cooldown = min(max(retry_after, 2.0), 30.0)
+        return cooldown, False
+
+    def _is_model_rate_limited(self, model_id: str) -> bool:
+        entry = self._rate_limited_until.get(model_id)
+        if entry is None:
+            return False
+        until, _daily = entry
+        if time.monotonic() >= until:
+            self._rate_limited_until.pop(model_id, None)
+            return False
+        return True
+
     def _record_model_failure(self, model_id: str, exc: Exception) -> None:
         if _is_model_unavailable_error(exc):
             self._unavailable_models.add(model_id)
             self._last_model_error = f"Model '{model_id}' is unavailable or not found: {exc}"
         elif isinstance(exc, RateLimitError):
-            self._last_model_error = f"Model '{model_id}' is temporarily rate-limited."
+            cooldown, is_daily = self._parse_rate_limit(exc)
+            self._rate_limited_until[model_id] = (time.monotonic() + cooldown, is_daily)
+            kind = "daily quota exhausted" if is_daily else "temporarily rate-limited"
+            self._last_model_error = f"Model '{model_id}' is {kind} (~{int(cooldown)}s)."
         else:
             return
         if self._last_verification and self._last_verification.active_model == model_id:
@@ -270,7 +331,7 @@ class GroqClient:
                 self._client = AsyncGroq(
                     api_key=self._api_key,
                     timeout=self._timeout_seconds,
-                    max_retries=1,
+                    max_retries=0,
                 )
         return self._client
 
@@ -435,10 +496,14 @@ class GroqClient:
 
     def _resolve_request_model(self, model: str | None) -> str:
         chosen = model or self.active_model
+        unavailable_or_rl = (
+            chosen in self._unavailable_models or self._is_model_rate_limited(chosen)
+        )
         if (
-            chosen in self._unavailable_models
+            unavailable_or_rl
             and self._fallback_model
             and self._fallback_model not in self._unavailable_models
+            and not self._is_model_rate_limited(self._fallback_model)
         ):
             return self._fallback_model
         return chosen
@@ -463,6 +528,8 @@ class GroqClient:
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+            if target_model.startswith("openai/gpt-oss"):
+                kwargs["reasoning_effort"] = "low"
 
         try:
             response = await client.chat.completions.create(**kwargs)
@@ -473,10 +540,24 @@ class GroqClient:
         except Exception as exc:  # noqa: BLE001
             if _is_model_unavailable_error(exc) or isinstance(exc, RateLimitError):
                 is_permanent = _is_model_unavailable_error(exc)
+                if isinstance(exc, RateLimitError):
+                    self._record_model_failure(target_model, exc)
+                    _, is_daily = self._rate_limited_until.get(target_model, (0.0, False))
+                    if not is_daily and target_model == self._fallback_model:
+                        # Bounded single jittered retry only for short transient RPM rate-limits
+                        await asyncio.sleep(0.2 + random.uniform(0.05, 0.2))
+                        try:
+                            response = await client.chat.completions.create(**kwargs)
+                            content = response.choices[0].message.content or ""
+                            return content.strip(), target_model
+                        except Exception as retry_exc:  # noqa: BLE001
+                            self._record_model_failure(target_model, retry_exc)
+                            raise self._translate_exception(retry_exc) from retry_exc
                 if (
                     target_model != self._fallback_model
                     and self._fallback_model
                     and self._fallback_model not in self._unavailable_models
+                    and not self._is_model_rate_limited(self._fallback_model)
                 ):
                     reason = (
                         f"Model '{target_model}' unavailable ({type(exc).__name__}); "
@@ -506,13 +587,24 @@ class GroqClient:
                     if (self._fallback_model and target_model != self._fallback_model)
                     else target_model
                 )
+                retry_max_tokens = (
+                    max(max_tokens, 1024)
+                    if "max completion tokens" in str(exc).lower()
+                    else max_tokens
+                )
                 retry_kwargs: dict[str, Any] = {
                     "model": retry_model,
                     "messages": _with_no_tools_instruction(messages),
                     "temperature": min(temperature, 0.3),
-                    "max_tokens": max_tokens,
+                    "max_tokens": retry_max_tokens,
                 }
-                if json_mode and "json_validate_failed" not in str(exc).lower():
+                if retry_model.startswith("openai/gpt-oss") and json_mode:
+                    retry_kwargs["reasoning_effort"] = "low"
+                is_json_validate_err = (
+                    "json_validate_failed" in str(exc).lower()
+                    or _extract_error_code(exc) == "json_validate_failed"
+                )
+                if json_mode and not is_json_validate_err:
                     retry_kwargs["response_format"] = {"type": "json_object"}
                 try:
                     response = await client.chat.completions.create(**retry_kwargs)
@@ -570,11 +662,14 @@ class GroqClient:
         except Exception as exc:  # noqa: BLE001
             if _is_model_unavailable_error(exc) or isinstance(exc, RateLimitError):
                 is_permanent = _is_model_unavailable_error(exc)
+                if isinstance(exc, RateLimitError):
+                    self._record_model_failure(target_model, exc)
                 if (
                     not yielded_any
                     and target_model != self._fallback_model
                     and self._fallback_model
                     and self._fallback_model not in self._unavailable_models
+                    and not self._is_model_rate_limited(self._fallback_model)
                 ):
                     reason = (
                         f"Streaming model '{target_model}' unavailable ({type(exc).__name__}); "

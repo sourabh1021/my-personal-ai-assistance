@@ -363,6 +363,15 @@ class MediaController:
         if act == "mute":
             try:
                 vol, muted = self._audio.set_mute(True)
+                if not muted:
+                    return MediaActionResult(
+                        success=False,
+                        action="mute",
+                        playback_state=self._playback_state,
+                        volume_percent=vol,
+                        muted=muted,
+                        message=f"Windows audio did not confirm mute state (volume {vol}%).",
+                    )
                 self._last_action = "mute"
                 return MediaActionResult(
                     success=True,
@@ -370,7 +379,7 @@ class MediaController:
                     playback_state=self._playback_state,
                     volume_percent=vol,
                     muted=muted,
-                    message="Audio muted.",
+                    message=f"Audio muted (volume {vol}%).",
                 )
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
@@ -384,6 +393,15 @@ class MediaController:
         if act == "unmute":
             try:
                 vol, muted = self._audio.set_mute(False)
+                if muted:
+                    return MediaActionResult(
+                        success=False,
+                        action="unmute",
+                        playback_state=self._playback_state,
+                        volume_percent=vol,
+                        muted=muted,
+                        message=f"Windows audio remained muted (volume {vol}%).",
+                    )
                 self._last_action = "unmute"
                 return MediaActionResult(
                     success=True,
@@ -417,13 +435,14 @@ class MediaController:
                     cur, _ = self._audio.get_state()
                     vol, muted = self._audio.adjust_volume(volume_percent - cur)
                 self._last_action = "volume_set"
+                mute_note = " (muted)" if muted else ""
                 return MediaActionResult(
                     success=True,
                     action="volume_set",
                     playback_state=self._playback_state,
                     volume_percent=vol,
                     muted=muted,
-                    message=f"Volume set to {vol}%.",
+                    message=f"Volume set to {vol}%{mute_note}.",
                 )
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
@@ -440,13 +459,14 @@ class MediaController:
                 vol, muted = self._audio.adjust_volume(delta)
                 self._last_action = act
                 verb_msg = "Increasing the volume" if act == "volume_up" else "Lowering the volume"
+                mute_note = " (muted)" if muted else ""
                 return MediaActionResult(
                     success=True,
                     action=act,
                     playback_state=self._playback_state,
                     volume_percent=vol,
                     muted=muted,
-                    message=f"{verb_msg} (now {vol}%).",
+                    message=f"{verb_msg} (now {vol}%{mute_note}).",
                 )
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)

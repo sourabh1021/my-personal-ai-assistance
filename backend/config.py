@@ -1,9 +1,12 @@
 """Typed application configuration and structured path management."""
 
+import os
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import dotenv_values
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,6 +19,32 @@ from ai_engine.model_config import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def resolve_app_root() -> Path:
+    """Resolve installation / resource root containing bundled code & read-only model assets."""
+    override = os.environ.get("JARVIS_APP_ROOT", "").strip()
+    if override:
+        return Path(override)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(str(meipass))
+    return PROJECT_ROOT
+
+
+def resolve_user_data_root(env_mode: str, explicit_dir: str = "") -> Path:
+    """Resolve persistent per-user storage outside the read-only Windows installation folder."""
+    if explicit_dir.strip():
+        return Path(explicit_dir.strip())
+    env_override = os.environ.get("JARVIS_USER_DATA_DIR", "").strip()
+    if env_override:
+        return Path(env_override)
+    if env_mode == "production":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "JARVIS AI 3.0"
+        return Path.home() / "AppData" / "Roaming" / "JARVIS AI 3.0"
+    return resolve_app_root()
+
+
 class Settings(BaseSettings):
     """Runtime settings loaded from environment variables and .env."""
 
@@ -23,13 +52,16 @@ class Settings(BaseSettings):
         env_file=str(PROJECT_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     app_name: str = Field(default="JARVIS AI 3.0", alias="JARVIS_APP_NAME")
-    app_version: str = "0.1.0"
+    app_version: str = "3.0.0"
     env: Literal["development", "production", "test"] = Field(
         default="development", alias="JARVIS_ENV"
     )
+    user_data_dir_raw: str = Field(default="", alias="JARVIS_USER_DATA_DIR")
+    app_root_raw: str = Field(default="", alias="JARVIS_APP_ROOT")
     host: str = Field(default="127.0.0.1", alias="JARVIS_HOST")
     port: int = Field(default=8000, alias="JARVIS_PORT")
     log_level: str = Field(default="INFO", alias="JARVIS_LOG_LEVEL")
@@ -91,7 +123,10 @@ class Settings(BaseSettings):
     stt_secondary_model: str = Field(
         default="whisper-large-v3-turbo", alias="JARVIS_STT_SECONDARY_MODEL"
     )
-    stt_language: str = Field(default="en", alias="JARVIS_STT_LANGUAGE")
+    stt_language: str = Field(default="auto", alias="JARVIS_STT_LANGUAGE")
+    language_preference: Literal["auto", "en", "hi", "hinglish"] = Field(
+        default="auto", alias="JARVIS_LANGUAGE_PREFERENCE"
+    )
     stt_custom_vocabulary_raw: str = Field(
         default="", alias="JARVIS_STT_CUSTOM_VOCABULARY"
     )
@@ -100,14 +135,20 @@ class Settings(BaseSettings):
     )
     vad_threshold: float = Field(default=0.45, alias="JARVIS_VAD_THRESHOLD")
     vad_pre_roll_ms: int = Field(default=560, alias="JARVIS_VAD_PRE_ROLL_MS")
-    vad_post_roll_ms: int = Field(default=224, alias="JARVIS_VAD_POST_ROLL_MS")
+    vad_post_roll_ms: int = Field(default=160, alias="JARVIS_VAD_POST_ROLL_MS")
     vad_min_speech_ms: int = Field(default=160, alias="JARVIS_VAD_MIN_SPEECH_MS")
-    vad_short_silence_ms: int = Field(default=480, alias="JARVIS_VAD_SHORT_SILENCE_MS")
-    vad_long_silence_ms: int = Field(default=980, alias="JARVIS_VAD_LONG_SILENCE_MS")
+    vad_short_silence_ms: int = Field(default=448, alias="JARVIS_VAD_SHORT_SILENCE_MS")
+    vad_long_silence_ms: int = Field(default=864, alias="JARVIS_VAD_LONG_SILENCE_MS")
     tesseract_cmd: str = Field(default="", alias="TESSERACT_CMD")
 
     def model_post_init(self, __context: Any) -> None:
-        """Sanitize deprecated chat model defaults from .env or environment variables."""
+        """Sanitize model defaults and load userData .env overrides in production mode."""
+        if self.env == "production" and self.user_env_path.exists():
+            user_vals = dotenv_values(self.user_env_path)
+            if not self.groq_api_key and user_vals.get("GROQ_API_KEY"):
+                self.groq_api_key = str(user_vals["GROQ_API_KEY"]).strip()
+            if not self.tesseract_cmd and user_vals.get("TESSERACT_CMD"):
+                self.tesseract_cmd = str(user_vals["TESSERACT_CMD"]).strip()
         resolved = resolve_chat_model_config(
             env_primary=self.groq_model,
             env_fallback=self.groq_fallback_model,
@@ -118,39 +159,61 @@ class Settings(BaseSettings):
             self.model_migration_notices = list(resolved.migrations)
 
     @property
+    def app_root(self) -> Path:
+        """Root containing read-only bundled application resources."""
+        if self.app_root_raw.strip():
+            return Path(self.app_root_raw.strip())
+        return resolve_app_root()
+
+    @property
+    def user_data_root(self) -> Path:
+        """Writable user data root (kept in AppData in production)."""
+        return resolve_user_data_root(self.env, self.user_data_dir_raw)
+
+    @property
+    def user_env_path(self) -> Path:
+        """Path where user-configured secrets/settings (.env) are persisted safely."""
+        if self.env == "production":
+            return self.user_data_root / ".env"
+        return PROJECT_ROOT / ".env"
+
+    @property
     def cors_origins(self) -> list[str]:
         """Parse comma-separated CORS origins."""
-        return [o.strip() for o in self.cors_origins_raw.split(",") if o.strip()]
+        origins = [o.strip() for o in self.cors_origins_raw.split(",") if o.strip()]
+        if "file://" not in origins:
+            origins.append("null")
+        return origins
 
     @property
     def db_path(self) -> Path:
-        """Resolve SQLite database path relative to project root."""
-        return self._resolve_path(self.db_path_raw)
+        """Resolve SQLite database path inside persistent user data directory."""
+        return self._resolve_user_path(self.db_path_raw)
 
     @property
     def captures_dir(self) -> Path:
-        """Resolve screenshot/camera capture directory."""
-        return self._resolve_path(self.captures_dir_raw)
+        """Resolve screenshot/camera capture directory inside user data directory."""
+        return self._resolve_user_path(self.captures_dir_raw)
 
     @property
     def logs_dir(self) -> Path:
-        """Resolve log directory."""
-        return self._resolve_path(self.logs_dir_raw)
+        """Resolve log directory inside user data directory."""
+        return self._resolve_user_path(self.logs_dir_raw)
 
     @property
     def vosk_model_dir(self) -> Path:
-        """Resolve local Vosk speech/wake-word model directory."""
-        return self._resolve_path(self.vosk_model_dir_raw)
+        """Resolve bundled local Vosk speech/wake-word model directory."""
+        return self._resolve_app_path(self.vosk_model_dir_raw)
 
     @property
     def vision_models_dir(self) -> Path:
-        """Resolve local ONNX vision models directory."""
-        return self._resolve_path(self.vision_models_dir_raw)
+        """Resolve bundled local ONNX vision models directory."""
+        return self._resolve_app_path(self.vision_models_dir_raw)
 
     @property
     def vad_model_path(self) -> Path:
-        """Resolve local Silero VAD ONNX model path."""
-        return self._resolve_path(self.vad_model_path_raw)
+        """Resolve bundled local Silero VAD ONNX model path."""
+        return self._resolve_app_path(self.vad_model_path_raw)
 
     @property
     def resolved_tesseract_cmd(self) -> Path | None:
@@ -170,10 +233,20 @@ class Settings(BaseSettings):
 
     def _resolve_path(self, raw: str) -> Path:
         path = Path(raw)
-        return path if path.is_absolute() else PROJECT_ROOT / path
+        return path if path.is_absolute() else self.app_root / path
+
+    def _resolve_app_path(self, raw: str) -> Path:
+        path = Path(raw)
+        return path if path.is_absolute() else self.app_root / path
+
+    def _resolve_user_path(self, raw: str) -> Path:
+        path = Path(raw)
+        return path if path.is_absolute() else self.user_data_root / path
 
     def ensure_directories(self) -> None:
-        """Create required runtime directories if missing."""
+        """Create required writable runtime directories if missing."""
+        if self.env == "production":
+            self.user_data_root.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.captures_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)

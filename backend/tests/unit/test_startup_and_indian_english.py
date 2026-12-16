@@ -224,3 +224,45 @@ def test_vocabulary_and_indian_english_dataset_and_natural_intents() -> None:
 
     r6 = rec.classify_by_rules("Please search for artificial intelligence internships.")
     assert r6 is not None and r6.intent == IntentType.SEARCH_WEB
+
+
+def test_startup_greeting_starts_immediately_even_while_primary_tts_loading(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    bus = EventBus()
+    sm = AssistantStateMachine(bus)
+
+    fake_tts = MagicMock()
+    fake_tts.is_available = True
+    fake_tts.audio_output_ready = True
+    fake_tts.output_device_name = "Test Speakers"
+    fake_tts.init_error = None
+    fake_tts.is_speaking = False
+    fake_tts._rate = 155
+    fake_tts._volume = 1.0
+    fake_tts._voice_id = "JARVIS_SHAAN"
+    fake_tts.provider_status.return_value = SimpleNamespace(
+        active_provider="f5_tts",
+        preferred_provider="f5_tts",
+        voice_profile="JARVIS_SHAAN",
+        status="loading",
+        detail="Loading CUDA...",
+        vram_mb=None,
+    )
+    fake_tts.speak.return_value = True
+
+    vm = VoiceManager(
+        event_bus=bus,
+        state_machine=sm,
+        vosk_model_dir=tmp_path / "missing_vosk",
+        tts_engine=fake_tts,
+        auto_startup_greeting=True,
+        auto_listen_after_greeting=False,
+    )
+    res = vm.trigger_startup_greeting_once("", session_id="fast-launch-1")
+    assert res["started"] is True
+    assert res["waiting_for_provider"] is False
+    fake_tts.speak.assert_called_once()
+    assert fake_tts.speak.call_args.kwargs.get("kind") == "startup_greeting"

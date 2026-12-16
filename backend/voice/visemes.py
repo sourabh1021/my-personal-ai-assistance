@@ -7,6 +7,8 @@ from typing import Any, TypedDict
 
 import numpy as np
 
+from voice.multilingual_phonetics import devanagari_to_roman_hinglish, has_devanagari
+
 logger = logging.getLogger("jarvis.voice.visemes")
 
 CANONICAL_VISEMES: tuple[str, ...] = (
@@ -307,7 +309,9 @@ DIGIT_WORDS = {
 
 
 def word_to_phoneme_visemes(word: str) -> list[str]:
-    """Resolve an English token to canonical pronunciation visemes using lexicon + G2P rules."""
+    """Resolve English, Hinglish, or Devanagari token to canonical pronunciation visemes."""
+    if has_devanagari(word):
+        word = devanagari_to_roman_hinglish(word)
     clean = re.sub(r"[^a-z0-9]", "", word.lower())
     if not clean:
         return []
@@ -407,14 +411,16 @@ def word_to_visemes(word: str, *, rate: int = 145) -> list[VisemeFrame]:
 
 
 def text_to_visemes(text: str, *, rate: int = 145) -> list[VisemeFrame]:
-    """Convert text into rate-scaled visemes preserving word breaks and punctuation pauses."""
+    """Convert English, Hinglish, or Hindi text into rate-scaled visemes."""
+    if has_devanagari(text):
+        text = devanagari_to_roman_hinglish(text)
     speed_scale = max(0.55, min(1.6, 145.0 / max(90, rate)))
     seq: list[VisemeFrame] = []
-    for token in re.findall(r"[A-Za-z0-9']+[A-Za-z0-9]*|[.,!?;:—-]", text):
+    for token in re.findall(r"[A-Za-z0-9']+[A-Za-z0-9]*|[.,!?;:—।-]", text):
         if token in (",", ";", ":"):
             seq.append(_make_frame("sil", int(140 * speed_scale), 0.0))
             continue
-        if token in (".", "!", "?", "—"):
+        if token in (".", "!", "?", "—", "।"):
             seq.append(_make_frame("sil", int(240 * speed_scale), 0.0))
             continue
         wframes = word_to_visemes(token, rate=rate)
@@ -627,6 +633,9 @@ def align_visemes_to_pcm(
     """Align spoken phonemes to real PCM via MMS_FA spans -> Vosk words -> RMS envelope."""
     if not pcm_bytes:
         return []
+
+    if has_devanagari(text):
+        text = devanagari_to_roman_hinglish(text)
 
     tokens = [t for t in re.findall(r"[A-Za-z0-9']+", text) if re.sub(r"[^a-z0-9]", "", t.lower())]
     token_phonemes = [word_to_phoneme_visemes(tok) for tok in tokens]

@@ -1,4 +1,4 @@
-"""Build groomed 3D hair, charcoal half-zip shirt, UV-baked futuristic jacket, emblem, trousers, and shoes."""
+"""Build groomed hair, charcoal half-zip shirt, UV-baked jacket, emblem, trousers, and shoes."""
 
 import math
 import os
@@ -318,7 +318,7 @@ def _bake_smooth_jacket_texture(
     wrist_x_max: float,
     wrist_z_min: float,
 ) -> bpy.types.Image:
-    """Bake crisp anti-aliased Cycles UV color map for leather panels, silver piping, and cyan cuffs."""
+    """Bake anti-aliased Cycles UV color map for leather panels, silver piping, and cyan cuffs."""
     bpy.ops.object.select_all(action="DESELECT")
     jacket.select_set(True)
     bpy.context.view_layer.objects.active = jacket
@@ -480,9 +480,10 @@ def _bake_smooth_jacket_texture(
     return bake_img
 
 
-def _build_jacket_and_emblem(basemesh: bpy.types.Object, rig: bpy.types.Object) -> tuple[bpy.types.Object, bpy.types.Object]:
+def _build_jacket_and_emblem(
+    basemesh: bpy.types.Object, rig: bpy.types.Object
+) -> tuple[bpy.types.Object, bpy.types.Object]:
     pelvis_z = _bone_z(rig, "pelvis.L", 0.96)
-    neck01_z = _bone_z(rig, "neck01", 1.549)
     shoulder_z = _bone_z(rig, "clavicle.L", 1.44)
     wrist_l_b = rig.data.bones.get("wrist.L")
     wrist_x_max = abs((rig.matrix_world @ wrist_l_b.head_local).x) if wrist_l_b else 0.62
@@ -587,11 +588,15 @@ def _build_jacket_and_emblem(basemesh: bpy.types.Object, rig: bpy.types.Object) 
 
     emblem = bpy.data.objects.new("JarvisChestEmblem", emblem_mesh)
     bpy.context.collection.objects.link(emblem)
-    emblem.data.materials.append(_make_pbr_mat("JarvisEmblemFrame", (0.03, 0.04, 0.055, 1.0), roughness=0.25, metallic=0.85))
+    emblem.data.materials.append(
+        _make_pbr_mat("JarvisEmblemFrame", (0.03, 0.04, 0.055, 1.0), roughness=0.25, metallic=0.85)
+    )
     emblem.data.materials.append(mat_cyan)
 
     rot_q = Vector((0, 0, 1)).rotation_difference(norm.normalized())
-    emblem.matrix_world = Matrix.Translation(loc + norm.normalized() * 0.0035) @ rot_q.to_matrix().to_4x4()
+    emblem.matrix_world = (
+        Matrix.Translation(loc + norm.normalized() * 0.0035) @ rot_q.to_matrix().to_4x4()
+    )
     bpy.context.view_layer.objects.active = emblem
     emblem.select_set(True)
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
@@ -605,7 +610,9 @@ def _build_trousers(basemesh: bpy.types.Object, rig: bpy.types.Object) -> bpy.ty
     waist_z = _bone_z(rig, "spine05", 1.02)
     ankle_z = _bone_z(rig, "foot.L", 0.085)
 
-    mat_pants = _make_pbr_mat("JarvisTrousersNavy", (0.025, 0.038, 0.068, 1.0), roughness=0.80, metallic=0.02)
+    mat_pants = _make_pbr_mat(
+        "JarvisTrousersNavy", (0.025, 0.038, 0.068, 1.0), roughness=0.80, metallic=0.02
+    )
 
     def keep_trousers(face: bmesh.types.BMFace) -> bool:
         c = face.calc_center_median()
@@ -649,8 +656,12 @@ def _build_shoes(basemesh: bpy.types.Object, rig: bpy.types.Object) -> bpy.types
     bm.to_mesh(shoes.data)
     bm.free()
 
-    mat_upper = _make_pbr_mat("JarvisShoeUpper", (0.025, 0.028, 0.034, 1.0), roughness=0.45, metallic=0.10)
-    mat_sole = _make_pbr_mat("JarvisShoeSole", (0.08, 0.088, 0.105, 1.0), roughness=0.62, metallic=0.10)
+    mat_upper = _make_pbr_mat(
+        "JarvisShoeUpper", (0.025, 0.028, 0.034, 1.0), roughness=0.45, metallic=0.10
+    )
+    mat_sole = _make_pbr_mat(
+        "JarvisShoeSole", (0.08, 0.088, 0.105, 1.0), roughness=0.62, metallic=0.10
+    )
     shoes.data.materials.clear()
     shoes.data.materials.append(mat_upper)
     shoes.data.materials.append(mat_sole)
@@ -662,7 +673,7 @@ def _build_shoes(basemesh: bpy.types.Object, rig: bpy.types.Object) -> bpy.types
 
 
 def mask_covered_body_faces(basemesh: bpy.types.Object, rig: bpy.types.Object) -> int:
-    """Remove HelperGeometry/JointCubes and covered torso/leg faces in Edit Mode (preserves shape keys)."""
+    """Remove HelperGeometry/JointCubes and covered body faces in Edit Mode (keeps shape keys)."""
     wrist_l_b = rig.data.bones.get("wrist.L")
     wrist_x = abs((rig.matrix_world @ wrist_l_b.head_local).x) if wrist_l_b else 0.62
     wrist_z = (rig.matrix_world @ wrist_l_b.head_local).z if wrist_l_b else 0.88
@@ -681,7 +692,11 @@ def mask_covered_body_faces(basemesh: bpy.types.Object, rig: bpy.types.Object) -
             covered.append(f)
             continue
         c = f.calc_center_median()
-        if _in_neck_hole(c) or c.z >= 1.56 or (math.hypot(c.x, c.y + 0.028) < 0.072 and c.z >= 1.475):
+        if (
+            _in_neck_hole(c)
+            or c.z >= 1.56
+            or (math.hypot(c.x, c.y + 0.028) < 0.072 and c.z >= 1.475)
+        ):
             continue
         if abs(c.x) >= wrist_x - 0.035 or (abs(c.x) > 0.25 and c.z < wrist_z + 0.035):
             continue
@@ -697,7 +712,9 @@ def mask_covered_body_faces(basemesh: bpy.types.Object, rig: bpy.types.Object) -
     return len(covered)
 
 
-def build_jarvis_outfit_and_hair(basemesh: bpy.types.Object, rig: bpy.types.Object) -> dict[str, Any]:
+def build_jarvis_outfit_and_hair(
+    basemesh: bpy.types.Object, rig: bpy.types.Object
+) -> dict[str, Any]:
     hair = _build_side_parted_hair(basemesh, rig)
     shirt = _build_inner_shirt(basemesh, rig)
     jacket, emblem = _build_jacket_and_emblem(basemesh, rig)

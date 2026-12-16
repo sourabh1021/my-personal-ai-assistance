@@ -77,6 +77,9 @@ async def send_message(
         "error_code": result.error_code,
         "speech_id": stream_handle.speech_id if stream_handle is not None else None,
         "timings": result.timings,
+        "detected_language": result.detected_language,
+        "response_language": result.response_language,
+        "is_code_switched": result.is_code_switched,
     }
 
 

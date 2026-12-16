@@ -82,9 +82,17 @@ class VoiceVocabulary:
         self.custom_terms = cleaned
         return self.all_terms()
 
-    def build_whisper_prompt(self, max_chars: int = 750) -> str:
-        """Build a compact Whisper decoding prompt within Whisper's 224-token budget."""
-        prefix = "Indian English and conversational Windows commands. Key terms: "
+    def build_whisper_prompt(
+        self, max_chars: int = 560, *, language_mode: str = "auto"
+    ) -> str:
+        """Build a compact multilingual Whisper prompt within Whisper's token budget."""
+        if language_mode == "en":
+            prefix = "Indian English and conversational Windows commands. Key terms: "
+        else:
+            prefix = (
+                "English, Hindi (हिंदी), and Hinglish Windows commands. "
+                "Preserve technical terms: "
+            )
         terms_out: list[str] = []
         running = len(prefix)
         for term in self.all_terms():
@@ -94,5 +102,5 @@ class VoiceVocabulary:
             terms_out.append(term)
             running += len(addition)
         if not terms_out:
-            return "Indian English and conversational Windows assistant commands."
+            return "English, Hindi, and Hinglish Windows assistant commands."
         return f"{prefix}{', '.join(terms_out)}."

@@ -12,8 +12,11 @@ from automation.app_launcher import AppLauncher
 from automation.browser import BrowserAutomation
 from automation.file_manager import FileManager
 from automation.media_control import MediaController
+from automation.system import SystemControlManager
 from core.errors import PermissionDeniedError, ToolExecutionError
 from memory.long_term_memory import LongTermMemory, MemoryValidationError
+from productivity.manager import ProductivityManager
+from productivity.time_parser import parse_natural_schedule
 from security.audit_log import AuditLogger
 from security.permissions import PermissionManager, RiskLevel
 from vision.document_qa import DocumentAnalyzer, DocumentTaskType
@@ -145,6 +148,208 @@ class SystemControlInput(BaseModel):
 class OptionalQueryInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = ""
+
+
+class BrightnessControlInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["up", "down", "set", "status", "min", "max"] = "status"
+    percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class PowerActionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["sleep", "restart", "shutdown"]
+    delay_seconds: int = Field(default=10, ge=5, le=300)
+
+
+class WifiControlInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["connect", "disconnect", "enable", "disable"]
+    ssid: str | None = Field(default=None, max_length=120)
+
+
+class BluetoothControlInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["enable", "disable", "list", "connect", "disconnect"]
+    device_name: str | None = Field(default=None, max_length=120)
+
+
+class WindowControlInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["focus", "minimize", "maximize"]
+    target: str = Field(min_length=1, max_length=120)
+
+
+class ProcessCloseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: str = Field(min_length=1, max_length=120)
+    force: bool = False
+
+
+class TaskManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["create", "list", "update", "complete", "search"] = "list"
+    task_id: str | None = None
+    title: str | None = Field(default=None, max_length=240)
+    description: str = Field(default="", max_length=2000)
+    due_date: str | None = None
+    due_time: str | None = None
+    due_text: str = ""
+    priority: str | None = None
+    status: str | None = None
+    category: str | None = None
+    tags: list[str] | None = None
+    recurrence: str = "none"
+    recurrence_rule: str = ""
+    view: str = "all"
+    query: str = ""
+    raw: str | None = None
+    raw_command: str | None = None
+
+
+class TaskDeleteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str | None = None
+    query: str | None = None
+
+
+class ReminderManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal[
+        "create", "list", "snooze", "reschedule", "dismiss", "complete", "cancelled"
+    ] = "create"
+    reminder_id: str | None = None
+    title: str | None = Field(default=None, max_length=240)
+    message: str = ""
+    when_text: str = ""
+    remind_at_utc: str | None = None
+    recurrence: str = "none"
+    recurrence_rule: str = ""
+    task_id: str | None = None
+    minutes: int = Field(default=15, ge=1, le=1440)
+    query: str = ""
+    include_inactive: bool = False
+    raw: str | None = None
+    raw_command: str | None = None
+
+
+class ReminderDeleteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reminder_id: str | None = None
+    query: str | None = None
+
+
+class NoteManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["create", "list", "search", "update", "pin", "archive"] = "create"
+    note_id: str | None = None
+    title: str | None = Field(default=None, max_length=240)
+    content: str | None = Field(default=None, max_length=8000)
+    category: str | None = None
+    tags: list[str] | None = None
+    pinned: bool | None = None
+    archived: bool | None = None
+    pinned_only: bool = False
+    include_archived: bool = False
+    query: str = ""
+    save_to_memory: bool = False
+    memory_consent_given: bool = False
+    raw: str | None = None
+    raw_command: str | None = None
+
+
+class NoteDeleteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note_id: str | None = None
+    query: str | None = None
+
+
+class CalendarManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["create", "list", "update"] = "list"
+    event_id: str | None = None
+    title: str | None = Field(default=None, max_length=240)
+    when_text: str = ""
+    start_at_utc: str | None = None
+    end_at_utc: str | None = None
+    duration_minutes: int = Field(default=60, ge=10, le=720)
+    description: str | None = None
+    category: str | None = None
+    location: str | None = None
+    recurrence: str = "none"
+    recurrence_rule: str = ""
+    reminder_minutes_before: int | None = 15
+    view: str = "week"
+    date: str | None = None
+    status: str | None = None
+    query: str = ""
+
+
+class CalendarDeleteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_id: str | None = None
+    query: str | None = None
+
+
+class FocusManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal[
+        "start", "pause", "resume", "completed", "cancelled", "status", "stats", "study_workflow"
+    ] = "start"
+    session_id: str | None = None
+    subject: str = "Focus Session"
+    duration_minutes: int | None = Field(default=None, ge=1, le=480)
+    mode: str = "pomodoro"
+    task_id: str | None = None
+    notes: str | None = None
+    app_name: str | None = None
+    days: int = Field(default=7, ge=1, le=90)
+
+
+class DailyPlanInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["daily_plan", "evening_summary", "propose_deferral"] = "daily_plan"
+    date: str | None = None
+    available_minutes: int | None = Field(default=None, ge=25, le=720)
+
+
+class ScheduleApplyInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["defer_low_priority"] = "defer_low_priority"
+
+
+class DailyBriefingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    greeting: str = ""
+
+
+class PreferenceManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["get", "set", "list"] = "list"
+    key: str | None = None
+    value: Any = None
+    category: str = "productivity"
+    consent_given: bool = True
+    save_note_memory: str | None = None
+
+
+class EmailDraftManageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["create", "list", "update", "status"] = "list"
+    draft_id: str | None = None
+    recipient: str | None = None
+    subject: str | None = None
+    body: str | None = None
+    raw: str | None = None
+    raw_command: str | None = None
+
+
+class EmailSendInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    draft_id: str | None = None
+    recipient: str | None = None
+    subject: str | None = None
+    body: str | None = None
 
 
 class MemorySaveInput(BaseModel):
@@ -477,6 +682,854 @@ async def _get_current_date(_: BaseModel) -> ToolOutput:
     )
 
 
+def _register_phase10_tools(
+    registry: ToolRegistry,
+    prod: ProductivityManager,
+    launcher: AppLauncher,
+) -> None:
+    """Register all Phase 10 productivity, planner, calendar, focus, note, and draft tools."""
+
+    async def _task_manage(args: BaseModel) -> ToolOutput:
+        data = TaskManageInput.model_validate(args.model_dump())
+        act = data.action
+        if act == "create":
+            title = (data.title or data.raw or data.raw_command or "").strip()
+            task = await prod.tasks.create_task(
+                title=title,
+                description=data.description,
+                due_date=data.due_date,
+                due_time=data.due_time,
+                due_text=data.due_text or (data.raw or ""),
+                priority=data.priority or "medium",
+                category=data.category or "general",
+                tags=data.tags,
+                recurrence=data.recurrence,
+                recurrence_rule=data.recurrence_rule,
+            )
+            due_part = f" (due {task['due_date']})" if task.get("due_date") else ""
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Added task '{task['title']}' [{task['priority']}]{due_part}.",
+                data={"task": task},
+            )
+        if act == "complete":
+            tid = data.task_id
+            if not tid:
+                q = (data.query or data.title or data.raw or "").strip()
+                if not q:
+                    pending = await prod.tasks.list_tasks(view="pending", limit=5)
+                    if not pending:
+                        return ToolOutput(
+                            success=False,
+                            implemented=True,
+                            message="You have no pending tasks to complete.",
+                            data={"matches": []},
+                        )
+                    names = ", ".join(m["title"] for m in pending[:4])
+                    return ToolOutput(
+                        success=False,
+                        implemented=True,
+                        message=(
+                            f"Which task would you like to mark completed? Pending tasks: {names}."
+                        ),
+                        data={"matches": pending[:5], "clarification_required": True},
+                    )
+                matches = await prod.tasks.find_by_query(q)
+                if not matches:
+                    return ToolOutput(
+                        success=False,
+                        implemented=True,
+                        message=f"No pending task matched '{q}'.",
+                        data={"matches": []},
+                    )
+                if len(matches) > 1 and matches[0]["title"].lower() != q.lower():
+                    names = ", ".join(m["title"] for m in matches[:4])
+                    return ToolOutput(
+                        success=False,
+                        implemented=True,
+                        message=f"Multiple tasks matched: {names}. Which one did you complete?",
+                        data={"matches": matches[:5], "clarification_required": True},
+                    )
+                tid = matches[0]["id"]
+            updated = await prod.tasks.update_task(tid, status="completed")
+            if updated is None:
+                return ToolOutput(success=False, implemented=True, message="Task not found.")
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Marked task '{updated['title']}' as completed.",
+                data={"task": updated},
+            )
+        if act == "update":
+            if not data.task_id:
+                raise ToolExecutionError("task_id is required to update a task.")
+            updates = {
+                k: v
+                for k, v in {
+                    "title": data.title,
+                    "description": data.description if data.description else None,
+                    "priority": data.priority,
+                    "status": data.status,
+                    "category": data.category,
+                    "tags": data.tags,
+                    "due_date": data.due_date,
+                    "due_time": data.due_time,
+                }.items()
+                if v is not None
+            }
+            updated = await prod.tasks.update_task(data.task_id, **updates)
+            if updated is None:
+                return ToolOutput(success=False, implemented=True, message="Task not found.")
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Updated task '{updated['title']}'.",
+                data={"task": updated},
+            )
+        items = await prod.tasks.list_tasks(
+            view=data.view,
+            priority=data.priority,
+            category=data.category,
+            search=data.query,
+        )
+        summary = ", ".join(f"{t['title']} ({t['priority']})" for t in items[:5])
+        msg = (
+            f"Found {len(items)} task(s): {summary}."
+            if items
+            else f"No tasks found for view '{data.view}'."
+        )
+        return ToolOutput(success=True, implemented=True, message=msg, data={"tasks": items})
+
+    async def _task_delete(args: BaseModel) -> ToolOutput:
+        data = TaskDeleteInput.model_validate(args.model_dump())
+        tid = data.task_id
+        if not tid and data.query:
+            matches = await prod.tasks.find_by_query(data.query, include_completed=True)
+            if len(matches) == 1:
+                tid = matches[0]["id"]
+            elif len(matches) > 1:
+                return ToolOutput(
+                    success=False,
+                    implemented=True,
+                    message="Multiple tasks matched that name; please pick the exact task.",
+                    data={"matches": matches[:5]},
+                )
+        if not tid:
+            return ToolOutput(success=False, implemented=True, message="Task not found.")
+        ok = await prod.tasks.delete_task(tid)
+        return ToolOutput(
+            success=ok,
+            implemented=True,
+            message="Task deleted." if ok else "Task not found.",
+            data={"deleted": ok, "task_id": tid},
+        )
+
+    async def _reminder_manage(args: BaseModel) -> ToolOutput:
+        data = ReminderManageInput.model_validate(args.model_dump())
+        act = data.action
+        if act == "create":
+            title = (data.title or data.raw or data.raw_command or "").strip()
+            when = (data.when_text or data.raw or data.raw_command or "").strip()
+            res = await prod.reminders.create_reminder(
+                title=title,
+                message=data.message,
+                when_text=when,
+                remind_at_utc=data.remind_at_utc,
+                recurrence=data.recurrence,
+                recurrence_rule=data.recurrence_rule,
+                task_id=data.task_id,
+            )
+            if res.get("ambiguous"):
+                return ToolOutput(
+                    success=True,
+                    implemented=True,
+                    message=str(res["clarification"]),
+                    data=res,
+                )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Reminder set: '{res['title']}'.",
+                data={"reminder": res},
+            )
+        if act == "snooze":
+            rid = data.reminder_id
+            if not rid:
+                rems = await prod.reminders.list_reminders(limit=10)
+                if not rems:
+                    return ToolOutput(
+                        success=False, implemented=True, message="No active reminder to snooze."
+                    )
+                rid = rems[0]["id"]
+            updated = await prod.reminders.snooze_reminder(rid, minutes=data.minutes)
+            if updated is None:
+                return ToolOutput(success=False, implemented=True, message="Reminder not found.")
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Snoozed '{updated['title']}' for {data.minutes} minute(s).",
+                data={"reminder": updated},
+            )
+        if act == "reschedule":
+            rid = data.reminder_id
+            if not rid:
+                active_rems = await prod.reminders.list_reminders(limit=50)
+                q_low = (data.query or "").strip().lower()
+                if q_low:
+                    matches = [r for r in active_rems if q_low in r["title"].lower()]
+                else:
+                    matches = active_rems
+                if len(matches) == 1:
+                    rid = matches[0]["id"]
+                elif len(matches) > 1:
+                    names = ", ".join(r["title"] for r in matches[:4])
+                    return ToolOutput(
+                        success=False,
+                        implemented=True,
+                        message=(
+                            f"Multiple reminders matched: {names}. "
+                            "Which one should I reschedule?"
+                        ),
+                        data={"matches": matches[:5]},
+                    )
+            if not rid:
+                return ToolOutput(
+                    success=False, implemented=True, message="No matching active reminder found."
+                )
+            res = await prod.reminders.reschedule_reminder(
+                rid,
+                when_text=data.when_text,
+                remind_at_utc=data.remind_at_utc,
+            )
+            if res is None:
+                return ToolOutput(success=False, implemented=True, message="Reminder not found.")
+            if res.get("ambiguous"):
+                return ToolOutput(
+                    success=True, implemented=True, message=str(res["clarification"]), data=res
+                )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Rescheduled reminder '{res['title']}'.",
+                data={"reminder": res},
+            )
+        if act in {"dismiss", "complete", "cancelled"}:
+            status_map = {"dismiss": "dismissed", "complete": "completed", "cancelled": "cancelled"}
+            rid = data.reminder_id
+            if not rid:
+                rems = await prod.reminders.list_reminders(limit=20)
+                q_low = (data.query or "").strip().lower()
+                matches = [r for r in rems if q_low in r["title"].lower()] if q_low else rems
+                if not matches:
+                    return ToolOutput(
+                        success=False, implemented=True, message="No active reminder found."
+                    )
+                if len(matches) > 1:
+                    names = ", ".join(r["title"] for r in matches[:4])
+                    return ToolOutput(
+                        success=False,
+                        implemented=True,
+                        message=f"Multiple active reminders found: {names}. Which one?",
+                        data={"matches": matches[:5], "clarification_required": True},
+                    )
+                rid = matches[0]["id"]
+            updated = await prod.reminders.set_status(rid, status_map[act])
+            if updated is None:
+                return ToolOutput(success=False, implemented=True, message="Reminder not found.")
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Reminder '{updated['title']}' marked {updated['status']}.",
+                data={"reminder": updated},
+            )
+        items = await prod.reminders.list_reminders(include_inactive=data.include_inactive)
+        summary = ", ".join(r["title"] for r in items[:5])
+        msg = (
+            f"You have {len(items)} active reminder(s): {summary}."
+            if items
+            else "You have no active reminders scheduled."
+        )
+        return ToolOutput(
+            success=True, implemented=True, message=msg, data={"reminders": items}
+        )
+
+    async def _reminder_delete(args: BaseModel) -> ToolOutput:
+        data = ReminderDeleteInput.model_validate(args.model_dump())
+        rid = data.reminder_id
+        if not rid and data.query:
+            items = await prod.reminders.list_reminders(include_inactive=True)
+            matches = [r for r in items if data.query.lower() in r["title"].lower()]
+            if len(matches) == 1:
+                rid = matches[0]["id"]
+        if not rid:
+            return ToolOutput(success=False, implemented=True, message="Reminder not found.")
+        ok = await prod.reminders.delete_reminder(rid)
+        return ToolOutput(
+            success=ok,
+            implemented=True,
+            message="Reminder deleted." if ok else "Reminder not found.",
+            data={"deleted": ok, "reminder_id": rid},
+        )
+
+    async def _note_manage(args: BaseModel) -> ToolOutput:
+        data = NoteManageInput.model_validate(args.model_dump())
+        act = data.action
+        if act == "create":
+            content = (data.content or data.raw or data.raw_command or data.title or "").strip()
+            title = (data.title or "").strip()
+            note = await prod.notes.create_note(
+                title=title,
+                content=content,
+                category=data.category or "general",
+                tags=data.tags,
+                pinned=bool(data.pinned),
+                save_to_memory=data.save_to_memory,
+                memory_consent_given=data.memory_consent_given,
+            )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Saved note '{note['title']}'.",
+                data={"note": note},
+            )
+        if act in {"update", "pin", "archive"}:
+            if not data.note_id:
+                raise ToolExecutionError("note_id is required to update a note.")
+            updates: dict[str, Any] = {
+                "title": data.title,
+                "content": data.content,
+                "category": data.category,
+                "tags": data.tags,
+                "pinned": True if act == "pin" and data.pinned is None else data.pinned,
+                "archived": True if act == "archive" and data.archived is None else data.archived,
+            }
+            updated = await prod.notes.update_note(data.note_id, **updates)
+            if updated is None:
+                return ToolOutput(success=False, implemented=True, message="Note not found.")
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Updated note '{updated['title']}'.",
+                data={"note": updated},
+            )
+        items = await prod.notes.list_notes(
+            search=data.query,
+            category=data.category,
+            pinned_only=data.pinned_only,
+            include_archived=data.include_archived,
+        )
+        summary = ", ".join(n["title"] for n in items[:5])
+        msg = f"Found {len(items)} note(s): {summary}." if items else "No matching notes found."
+        return ToolOutput(success=True, implemented=True, message=msg, data={"notes": items})
+
+    async def _note_delete(args: BaseModel) -> ToolOutput:
+        data = NoteDeleteInput.model_validate(args.model_dump())
+        nid = data.note_id
+        if not nid and data.query:
+            matches = await prod.notes.list_notes(search=data.query, include_archived=True)
+            if len(matches) == 1:
+                nid = matches[0]["id"]
+        if not nid:
+            return ToolOutput(success=False, implemented=True, message="Note not found.")
+        ok = await prod.notes.delete_note(nid)
+        return ToolOutput(
+            success=ok,
+            implemented=True,
+            message="Note deleted." if ok else "Note not found.",
+            data={"deleted": ok, "note_id": nid},
+        )
+
+    async def _calendar_manage(args: BaseModel) -> ToolOutput:
+        data = CalendarManageInput.model_validate(args.model_dump())
+        act = data.action
+        if act == "create":
+            ev = await prod.calendar.create_event(
+                title=(data.title or data.query or "Scheduled Event").strip(),
+                when_text=data.when_text,
+                start_at_utc=data.start_at_utc,
+                end_at_utc=data.end_at_utc,
+                duration_minutes=data.duration_minutes,
+                description=data.description or "",
+                category=data.category or "general",
+                location=data.location or "",
+                recurrence=data.recurrence,
+                recurrence_rule=data.recurrence_rule,
+                reminder_minutes_before=data.reminder_minutes_before,
+            )
+            if ev.get("ambiguous"):
+                return ToolOutput(
+                    success=True, implemented=True, message=str(ev["clarification"]), data=ev
+                )
+            conflict_note = (
+                f" Notice: overlaps with {len(ev['conflicts'])} existing event(s)."
+                if ev.get("conflicts")
+                else ""
+            )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Scheduled '{ev['title']}'.{conflict_note}",
+                data={"event": ev},
+            )
+        if act == "update":
+            eid = data.event_id
+            if not eid and data.query:
+                evs = await prod.calendar.list_events(view="all")
+                matches = [e for e in evs if data.query.lower() in e["title"].lower()]
+                if len(matches) == 1:
+                    eid = matches[0]["id"]
+            if not eid:
+                return ToolOutput(
+                    success=False, implemented=True, message="Calendar event not found."
+                )
+            updated = await prod.calendar.update_event(
+                eid,
+                title=data.title,
+                when_text=data.when_text or None,
+                start_at_utc=data.start_at_utc,
+                end_at_utc=data.end_at_utc,
+                description=data.description,
+                category=data.category,
+                location=data.location,
+                status=data.status,
+            )
+            if updated is None:
+                return ToolOutput(
+                    success=False, implemented=True, message="Calendar event not found."
+                )
+            if updated.get("ambiguous"):
+                return ToolOutput(
+                    success=True,
+                    implemented=True,
+                    message=str(updated["clarification"]),
+                    data=updated,
+                )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Updated event '{updated['title']}'.",
+                data={"event": updated},
+            )
+        events = await prod.calendar.list_events(view=data.view, reference_date=data.date)
+        summary = ", ".join(e["title"] for e in events[:5])
+        msg = (
+            f"Found {len(events)} calendar event(s): {summary}."
+            if events
+            else f"No calendar events found for this {data.view}."
+        )
+        return ToolOutput(
+            success=True,
+            implemented=True,
+            message=msg,
+            data={"events": events, "sync": prod.calendar.external_sync_status()},
+        )
+
+    async def _calendar_delete(args: BaseModel) -> ToolOutput:
+        data = CalendarDeleteInput.model_validate(args.model_dump())
+        eid = data.event_id
+        if not eid and data.query:
+            q_low = data.query.lower()
+            evs = await prod.calendar.list_events(view="all")
+            matches = [e for e in evs if q_low in e["title"].lower()]
+            if not matches and any(k in q_low for k in ("tomorrow", "kal", "meeting", "event")):
+                target_when = parse_natural_schedule(data.query)
+                if target_when.due_date:
+                    matches = await prod.calendar.list_events(
+                        view="day", reference_date=target_when.due_date
+                    )
+            if len(matches) == 1:
+                eid = matches[0]["id"]
+            elif len(matches) > 1:
+                return ToolOutput(
+                    success=False,
+                    implemented=True,
+                    message="Multiple calendar events matched; please specify which event.",
+                    data={"matches": matches[:5]},
+                )
+        if not eid:
+            return ToolOutput(success=False, implemented=True, message="Calendar event not found.")
+        ok = await prod.calendar.delete_event(eid)
+        return ToolOutput(
+            success=ok,
+            implemented=True,
+            message="Calendar event deleted." if ok else "Calendar event not found.",
+            data={"deleted": ok, "event_id": eid},
+        )
+
+    async def _focus_manage(args: BaseModel) -> ToolOutput:
+        data = FocusManageInput.model_validate(args.model_dump())
+        act = data.action
+        if act in {"start", "study_workflow"}:
+            if act == "study_workflow" and data.subject.lower() in {"focus session", "study", ""}:
+                study_tasks = await prod.tasks.list_tasks(view="pending", search="study", limit=5)
+                if not study_tasks:
+                    study_tasks = await prod.tasks.list_tasks(
+                        view="pending", category="study", limit=5
+                    )
+                if not study_tasks and not data.app_name:
+                    return ToolOutput(
+                        success=True,
+                        implemented=True,
+                        message="Which subject or task would you like to study in this session?",
+                        data={"clarification_required": True},
+                    )
+                subj = study_tasks[0]["title"] if study_tasks else "Study Session"
+                tid = study_tasks[0]["id"] if study_tasks else data.task_id
+            else:
+                subj = data.subject
+                tid = data.task_id
+            launched_app: str | None = None
+            if data.app_name:
+                res_app = await asyncio.to_thread(launcher.open_app, data.app_name)
+                if res_app.get("success"):
+                    launched_app = str(res_app.get("app_name") or data.app_name)
+            sess = await prod.focus.start_session(
+                subject=subj,
+                duration_minutes=data.duration_minutes,
+                mode="study" if act == "study_workflow" else data.mode,
+                task_id=tid,
+                notes=data.notes or "",
+            )
+            app_note = f" Opened {launched_app}." if launched_app else ""
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=(
+                    f"Started {sess['planned_minutes']}-minute {sess['mode']} "
+                    f"session for '{sess['subject']}'.{app_note}"
+                ),
+                data={"session": sess, "launched_app": launched_app},
+            )
+        if act == "pause":
+            active = data.session_id or (
+                (await prod.focus.get_active_session()) or {}
+            ).get("id")
+            if not active:
+                return ToolOutput(success=False, implemented=True, message="No active focus timer.")
+            sess = await prod.focus.pause_session(str(active))
+            return ToolOutput(
+                success=sess is not None,
+                implemented=True,
+                message="Focus session paused." if sess else "Focus session not found.",
+                data={"session": sess},
+            )
+        if act == "resume":
+            active = data.session_id or (
+                (await prod.focus.get_active_session()) or {}
+            ).get("id")
+            if not active:
+                return ToolOutput(success=False, implemented=True, message="No paused focus timer.")
+            sess = await prod.focus.resume_session(str(active))
+            return ToolOutput(
+                success=sess is not None,
+                implemented=True,
+                message="Resumed focus session." if sess else "Focus session not found.",
+                data={"session": sess},
+            )
+        if act in {"completed", "cancelled"}:
+            active = data.session_id or (
+                (await prod.focus.get_active_session()) or {}
+            ).get("id")
+            if not active:
+                return ToolOutput(success=False, implemented=True, message="No active focus timer.")
+            sess = await prod.focus.finish_session(str(active), status=act, notes=data.notes)
+            return ToolOutput(
+                success=sess is not None,
+                implemented=True,
+                message=f"Focus session {act}." if sess else "Focus session not found.",
+                data={"session": sess},
+            )
+        if act == "stats":
+            st = await prod.focus.stats(days=data.days)
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=(
+                    f"You focused for {st['period_focus_hours']} hours across "
+                    f"{st['completed_sessions']} completed session(s) in the last {data.days} days."
+                ),
+                data={"stats": st},
+            )
+        active_sess = await prod.focus.get_active_session()
+        st = await prod.focus.stats(days=data.days)
+        msg = (
+            f"Active focus session '{active_sess['subject']}' ({active_sess['status']})."
+            if active_sess
+            else "No focus timer is currently running."
+        )
+        return ToolOutput(
+            success=True,
+            implemented=True,
+            message=msg,
+            data={"active_session": active_sess, "stats": st},
+        )
+
+    async def _daily_plan(args: BaseModel) -> ToolOutput:
+        data = DailyPlanInput.model_validate(args.model_dump())
+        if data.action == "evening_summary":
+            ev = await prod.planner.evening_summary()
+            return ToolOutput(success=True, implemented=True, message=ev["summary"], data=ev)
+        if data.action == "propose_deferral":
+            prop = await prod.planner.propose_weekend_deferral()
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=(
+                    f"{prop['message']} Say yes or confirm if you want me to reschedule them."
+                    if prop["confirmation_required"]
+                    else prop["message"]
+                ),
+                data=prop,
+            )
+        plan = await prod.planner.build_daily_plan(
+            target_date=data.date, available_minutes=data.available_minutes
+        )
+        top = ", ".join(t["title"] for t in plan["top_priorities"][:3])
+        msg = (
+            f"Prepared your schedule for {plan['date']} ({len(plan['blocks'])} block(s)). "
+            + (f"Top priorities: {top}." if top else "No pending tasks to schedule.")
+        )
+        return ToolOutput(success=True, implemented=True, message=msg, data={"plan": plan})
+
+    async def _schedule_apply(args: BaseModel) -> ToolOutput:
+        _ = ScheduleApplyInput.model_validate(args.model_dump())
+        res = await prod.planner.apply_weekend_deferral(user_confirmed=True)
+        return ToolOutput(
+            success=True,
+            implemented=True,
+            message=f"Moved {res['updated_count']} low-priority task(s) to {res['target_date']}.",
+            data=res,
+        )
+
+    async def _daily_briefing(args: BaseModel) -> ToolOutput:
+        data = DailyBriefingInput.model_validate(args.model_dump())
+        briefing = await prod.briefing.generate_briefing(greeting=data.greeting)
+        return ToolOutput(
+            success=True,
+            implemented=True,
+            message=briefing["summary"],
+            data={"briefing": briefing},
+        )
+
+    async def _preference_manage(args: BaseModel) -> ToolOutput:
+        data = PreferenceManageInput.model_validate(args.model_dump())
+        if data.action == "set":
+            if not data.key:
+                raise ToolExecutionError("Preference key is required.")
+            prefs = await prod.preferences.set_preference(
+                key=data.key,
+                value=data.value,
+                category=data.category,
+                consent_given=data.consent_given,
+                save_note_memory=data.save_note_memory,
+            )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Saved preference '{data.key}'.",
+                data={"preferences": prefs},
+            )
+        ctx = await prod.preferences.summarize_personal_context()
+        prefs = ctx["structured_preferences"]
+        msg = (
+            f"Working hours {prefs.get('work_start_hour')}:00–{prefs.get('work_end_hour')}:00, "
+            f"study time {prefs.get('preferred_study_time')}, "
+            f"Pomodoro {prefs.get('pomodoro_minutes')}m."
+        )
+        return ToolOutput(success=True, implemented=True, message=msg, data=ctx)
+
+    async def _email_draft(args: BaseModel) -> ToolOutput:
+        data = EmailDraftManageInput.model_validate(args.model_dump())
+        act = data.action
+        if act == "create":
+            subj = (data.subject or data.raw or data.raw_command or "Draft Email").strip()
+            body = (data.body or data.raw or data.raw_command or "").strip()
+            if not body:
+                return ToolOutput(
+                    success=True,
+                    implemented=True,
+                    message="What would you like the email body to say?",
+                    data={"clarification_required": True},
+                )
+            draft = await prod.email.create_draft(
+                recipient=data.recipient or "",
+                subject=subj,
+                body=body,
+            )
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Created email draft '{draft['subject']}' (not sent).",
+                data={"draft": draft, "integration": prod.email.integration_status()},
+            )
+        if act == "update":
+            if not data.draft_id:
+                raise ToolExecutionError("draft_id is required to update an email draft.")
+            draft = await prod.email.update_draft(
+                data.draft_id,
+                recipient=data.recipient,
+                subject=data.subject,
+                body=data.body,
+            )
+            if draft is None:
+                return ToolOutput(success=False, implemented=True, message="Draft not found.")
+            return ToolOutput(
+                success=True,
+                implemented=True,
+                message=f"Updated draft '{draft['subject']}'.",
+                data={"draft": draft},
+            )
+        if act == "status":
+            st = prod.email.integration_status()
+            return ToolOutput(success=True, implemented=True, message=st["message"], data=st)
+        drafts = await prod.email.list_drafts()
+        return ToolOutput(
+            success=True,
+            implemented=True,
+            message=f"You have {len(drafts)} local email draft(s).",
+            data={"drafts": drafts, "integration": prod.email.integration_status()},
+        )
+
+    async def _email_send(args: BaseModel) -> ToolOutput:
+        data = EmailSendInput.model_validate(args.model_dump())
+        did = data.draft_id
+        if not did and data.recipient and data.body:
+            created = await prod.email.create_draft(
+                recipient=data.recipient,
+                subject=data.subject or "Message from JARVIS",
+                body=data.body,
+            )
+            did = created["id"]
+        if not did:
+            return ToolOutput(
+                success=False,
+                implemented=True,
+                message="Please specify the draft and recipient address before sending.",
+            )
+        res = await prod.email.prepare_send(did)
+        return ToolOutput(success=True, implemented=True, message=res["message"], data=res)
+
+    phase10_defs = [
+        (
+            "task_manage",
+            "Create, list, search, update, or complete personal tasks.",
+            RiskLevel.LOW,
+            TaskManageInput,
+            _task_manage,
+        ),
+        (
+            "task_delete",
+            "Delete a personal task after explicit user confirmation.",
+            RiskLevel.SENSITIVE,
+            TaskDeleteInput,
+            _task_delete,
+        ),
+        (
+            "reminder_manage",
+            "Create, list, snooze, reschedule, dismiss, or complete persistent reminders.",
+            RiskLevel.LOW,
+            ReminderManageInput,
+            _reminder_manage,
+        ),
+        (
+            "reminder_delete",
+            "Delete a reminder after explicit user confirmation.",
+            RiskLevel.SENSITIVE,
+            ReminderDeleteInput,
+            _reminder_delete,
+        ),
+        (
+            "note_manage",
+            "Create, search, edit, pin, or archive personal notes.",
+            RiskLevel.LOW,
+            NoteManageInput,
+            _note_manage,
+        ),
+        (
+            "note_delete",
+            "Delete a personal note after explicit user confirmation.",
+            RiskLevel.SENSITIVE,
+            NoteDeleteInput,
+            _note_delete,
+        ),
+        (
+            "calendar_manage",
+            "Create, view, or update internal calendar events.",
+            RiskLevel.LOW,
+            CalendarManageInput,
+            _calendar_manage,
+        ),
+        (
+            "calendar_delete",
+            "Cancel or delete a calendar event after explicit user confirmation.",
+            RiskLevel.SENSITIVE,
+            CalendarDeleteInput,
+            _calendar_delete,
+        ),
+        (
+            "focus_manage",
+            "Start, pause, resume, finish, or inspect study/Pomodoro focus sessions.",
+            RiskLevel.LOW,
+            FocusManageInput,
+            _focus_manage,
+        ),
+        (
+            "daily_plan",
+            "Generate daily time-block plans or propose schedule adjustments safely.",
+            RiskLevel.READ_ONLY,
+            DailyPlanInput,
+            _daily_plan,
+        ),
+        (
+            "schedule_apply",
+            "Apply bulk schedule changes after explicit user confirmation.",
+            RiskLevel.SENSITIVE,
+            ScheduleApplyInput,
+            _schedule_apply,
+        ),
+        (
+            "daily_briefing",
+            "Summarize today's date, tasks, deadlines, reminders, calendar, and focus stats.",
+            RiskLevel.READ_ONLY,
+            DailyBriefingInput,
+            _daily_briefing,
+        ),
+        (
+            "preference_manage",
+            "Read or update consented productivity and personal preferences.",
+            RiskLevel.LOW,
+            PreferenceManageInput,
+            _preference_manage,
+        ),
+        (
+            "email_draft",
+            "Create, edit, or list local email drafts without external delivery.",
+            RiskLevel.LOW,
+            EmailDraftManageInput,
+            _email_draft,
+        ),
+        (
+            "email_send",
+            "Approve and prepare an email for external sending after confirmation.",
+            RiskLevel.SENSITIVE,
+            EmailSendInput,
+            _email_send,
+        ),
+    ]
+    for name, desc, risk, schema, handler in phase10_defs:
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=desc,
+                risk_level=risk,
+                input_schema=schema,
+                handler=handler,
+                implemented=True,
+            )
+        )
+
+
 def build_default_tool_registry(
     permissions: PermissionManager,
     audit_logger: AuditLogger | None = None,
@@ -495,14 +1548,17 @@ def build_default_tool_registry(
     scene_recognizer: SceneRecognitionService | None = None,
     webcam_service: WebcamService | None = None,
     visual_memory: VisualMemoryService | None = None,
+    system_manager: SystemControlManager | None = None,
+    productivity_manager: ProductivityManager | None = None,
 ) -> ToolRegistry:
-    """Create ToolRegistry populated with Phases 2-6 tools and future contracts."""
+    """Create ToolRegistry populated with Phases 2-7 tools and future contracts."""
     registry = ToolRegistry(permissions=permissions, audit_logger=audit_logger)
 
     launcher = app_launcher or AppLauncher()
     browser = browser_automation or BrowserAutomation()
     files = file_manager or FileManager()
     media = media_controller or MediaController(browser=browser)
+    sys_mgr = system_manager or SystemControlManager(media_controller=media)
 
     registry.register(
         ToolDefinition(
@@ -1043,6 +2099,384 @@ def build_default_tool_registry(
             implemented=True,
         )
     )
+
+    # --- Phase 7 Windows System Control & Device Management tools ---
+    async def _volume_status(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.volume_status)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _brightness_control(args: BaseModel) -> ToolOutput:
+        data = BrightnessControlInput.model_validate(args.model_dump())
+        if data.action == "status":
+            res = await asyncio.to_thread(sys_mgr.brightness.status)
+        elif data.action == "up":
+            res = await asyncio.to_thread(
+                sys_mgr.brightness.adjust, sys_mgr.brightness.DEFAULT_STEP
+            )
+        elif data.action == "down":
+            res = await asyncio.to_thread(
+                sys_mgr.brightness.adjust, -sys_mgr.brightness.DEFAULT_STEP
+            )
+        elif data.action == "min":
+            res = await asyncio.to_thread(sys_mgr.brightness.set_level, 0)
+        elif data.action == "max":
+            res = await asyncio.to_thread(sys_mgr.brightness.set_level, 100)
+        else:
+            if data.percent is None:
+                res = await asyncio.to_thread(sys_mgr.brightness.status)
+            else:
+                res = await asyncio.to_thread(sys_mgr.brightness.set_level, data.percent)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _battery_status(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.battery.get_status)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _system_info(args: BaseModel) -> ToolOutput:
+        data = OptionalQueryInput.model_validate(args.model_dump())
+        res = await asyncio.to_thread(sys_mgr.system_info.collect, focus=data.query or "summary")
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _power_status(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.power.status)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _power_lock(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.power.lock)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _power_cancel_shutdown(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.power.execute_power_action, "cancel_shutdown")
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _power_action(args: BaseModel) -> ToolOutput:
+        data = PowerActionInput.model_validate(args.model_dump())
+        res = await asyncio.to_thread(
+            sys_mgr.power.execute_power_action, data.action, delay_seconds=data.delay_seconds
+        )
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _wifi_status(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.wifi.status)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _wifi_list(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.wifi.list_networks)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _wifi_control(args: BaseModel) -> ToolOutput:
+        data = WifiControlInput.model_validate(args.model_dump())
+        if data.action == "connect":
+            res = await asyncio.to_thread(sys_mgr.wifi.connect, data.ssid or "")
+        elif data.action == "disconnect":
+            res = await asyncio.to_thread(sys_mgr.wifi.disconnect)
+        elif data.action == "enable":
+            res = await asyncio.to_thread(sys_mgr.wifi.set_enabled, True)
+        else:
+            res = await asyncio.to_thread(sys_mgr.wifi.set_enabled, False)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _wifi_enable(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.wifi.set_enabled, True)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _bluetooth_status(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.bluetooth.status)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _bluetooth_enable(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.bluetooth.set_enabled, True)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _bluetooth_list(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.bluetooth.device_action, "list", "")
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _bluetooth_control(args: BaseModel) -> ToolOutput:
+        data = BluetoothControlInput.model_validate(args.model_dump())
+        if data.action == "enable":
+            res = await asyncio.to_thread(sys_mgr.bluetooth.set_enabled, True)
+        elif data.action == "disable":
+            res = await asyncio.to_thread(sys_mgr.bluetooth.set_enabled, False)
+        else:
+            res = await asyncio.to_thread(
+                sys_mgr.bluetooth.device_action, data.action, data.device_name or ""
+            )
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _process_list(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.processes.list_apps)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _active_application(_args: BaseModel) -> ToolOutput:
+        res = await asyncio.to_thread(sys_mgr.processes.active_app)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _window_control(args: BaseModel) -> ToolOutput:
+        data = WindowControlInput.model_validate(args.model_dump())
+        res = await asyncio.to_thread(sys_mgr.processes.window_action, data.target, data.action)
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _process_close(args: BaseModel) -> ToolOutput:
+        data = ProcessCloseInput.model_validate(args.model_dump())
+        res = await asyncio.to_thread(
+            sys_mgr.processes.close_application, data.target, force=data.force
+        )
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    phase7_defs = [
+        (
+            "volume_status",
+            "Read current Windows master volume and mute state.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _volume_status,
+        ),
+        (
+            "brightness_control",
+            "Read or adjust Windows display brightness.",
+            RiskLevel.LOW,
+            BrightnessControlInput,
+            _brightness_control,
+        ),
+        (
+            "battery_status",
+            "Read live battery percentage and charging state.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _battery_status,
+        ),
+        (
+            "system_info",
+            "Read live CPU, RAM, disk, GPU, OS, and uptime metrics.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _system_info,
+        ),
+        (
+            "power_status",
+            "Read AC power and pending shutdown state.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _power_status,
+        ),
+        (
+            "power_lock",
+            "Lock the Windows workstation.",
+            RiskLevel.LOW,
+            OptionalQueryInput,
+            _power_lock,
+        ),
+        (
+            "power_cancel_shutdown",
+            "Cancel a pending scheduled shutdown or restart.",
+            RiskLevel.LOW,
+            OptionalQueryInput,
+            _power_cancel_shutdown,
+        ),
+        (
+            "power_action",
+            "Sleep, restart, or shut down Windows after explicit confirmation.",
+            RiskLevel.SENSITIVE,
+            PowerActionInput,
+            _power_action,
+        ),
+        (
+            "wifi_status",
+            "Check Windows Wi-Fi connection status.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _wifi_status,
+        ),
+        (
+            "wifi_list",
+            "List nearby Wi-Fi SSIDs.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _wifi_list,
+        ),
+        (
+            "wifi_enable",
+            "Enable the Windows Wi-Fi adapter.",
+            RiskLevel.LOW,
+            OptionalQueryInput,
+            _wifi_enable,
+        ),
+        (
+            "wifi_control",
+            "Connect, disconnect, or disable Wi-Fi adapter.",
+            RiskLevel.SENSITIVE,
+            WifiControlInput,
+            _wifi_control,
+        ),
+        (
+            "bluetooth_status",
+            "Check Windows Bluetooth radio and paired devices.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _bluetooth_status,
+        ),
+        (
+            "bluetooth_list",
+            "List paired and connected Bluetooth devices.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _bluetooth_list,
+        ),
+        (
+            "bluetooth_enable",
+            "Enable the Windows Bluetooth adapter.",
+            RiskLevel.LOW,
+            OptionalQueryInput,
+            _bluetooth_enable,
+        ),
+        (
+            "bluetooth_control",
+            "Disable or manage paired Bluetooth devices.",
+            RiskLevel.SENSITIVE,
+            BluetoothControlInput,
+            _bluetooth_control,
+        ),
+        (
+            "process_list",
+            "List open user application windows.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _process_list,
+        ),
+        (
+            "active_application",
+            "Identify active foreground application window.",
+            RiskLevel.READ_ONLY,
+            OptionalQueryInput,
+            _active_application,
+        ),
+        (
+            "window_control",
+            "Focus, minimize, or maximize an open application window.",
+            RiskLevel.LOW,
+            WindowControlInput,
+            _window_control,
+        ),
+        (
+            "process_close",
+            "Close or force-terminate an application after confirmation.",
+            RiskLevel.SENSITIVE,
+            ProcessCloseInput,
+            _process_close,
+        ),
+    ]
+    for name, desc, risk, schema, handler in phase7_defs:
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=desc,
+                risk_level=risk,
+                input_schema=schema,
+                handler=handler,
+                implemented=True,
+            )
+        )
 
     if screenshot_service is not None:
         async def _screenshot_capture(args: BaseModel) -> ToolOutput:
@@ -1949,38 +3383,81 @@ def build_default_tool_registry(
             )
         )
 
-    future_contracts: list[tuple[str, str, RiskLevel, type[BaseModel], str]] = [
-        (
-            "system_info",
-            "Read live CPU, RAM, disk, and battery metrics.",
-            RiskLevel.READ_ONLY,
-            OptionalQueryInput,
-            "Phase 7",
-        ),
-        (
-            "system_control",
-            "Control volume, brightness, or system state.",
-            RiskLevel.SENSITIVE,
-            SystemControlInput,
-            "Phase 7",
-        ),
-        ("note_manage", "Create or manage notes.", RiskLevel.LOW, GenericActionInput, "Phase 10"),
-        ("task_manage", "Create or manage tasks.", RiskLevel.LOW, GenericActionInput, "Phase 10"),
-        (
-            "reminder_manage",
-            "Create or manage reminders.",
-            RiskLevel.LOW,
-            GenericActionInput,
-            "Phase 10",
-        ),
-        (
-            "email_draft",
-            "Draft or send email.",
-            RiskLevel.SENSITIVE,
-            GenericActionInput,
-            "Phase 10",
-        ),
-    ]
+    if productivity_manager is not None:
+        _register_phase10_tools(registry, productivity_manager, launcher)
+
+    def _sys_out(res: Any) -> ToolOutput:
+        return ToolOutput(
+            success=res.success,
+            implemented=True,
+            message=res.message,
+            data=res.to_tool_payload(),
+        )
+
+    async def _system_control_dispatch(args: BaseModel) -> ToolOutput:
+        data = SystemControlInput.model_validate(args.model_dump())
+        raw_l = data.raw_command.lower()
+        if "brightness" in raw_l:
+            return _sys_out(await asyncio.to_thread(sys_mgr.brightness.status))
+        if "shutdown" in raw_l or "shut down" in raw_l:
+            return _sys_out(await asyncio.to_thread(sys_mgr.power.shutdown, user_confirmed=True))
+        if "restart" in raw_l:
+            return _sys_out(await asyncio.to_thread(sys_mgr.power.restart, user_confirmed=True))
+        if "lock" in raw_l:
+            return _sys_out(await asyncio.to_thread(sys_mgr.power.lock))
+        return ToolOutput(
+            success=False,
+            implemented=True,
+            message="Please specify a concrete system action (e.g. lock, brightness, or restart).",
+        )
+
+    registry.register(
+        ToolDefinition(
+            name="system_control",
+            description=(
+                "Control display brightness or system power state (shutdown, restart, lock)."
+            ),
+            risk_level=RiskLevel.SENSITIVE,
+            input_schema=SystemControlInput,
+            handler=_system_control_dispatch,
+            implemented=True,
+        )
+    )
+
+    future_contracts: list[tuple[str, str, RiskLevel, type[BaseModel], str]] = []
+    if productivity_manager is None:
+        future_contracts.extend(
+            [
+                (
+                    "note_manage",
+                    "Create or manage notes.",
+                    RiskLevel.LOW,
+                    NoteManageInput,
+                    "Phase 10",
+                ),
+                (
+                    "task_manage",
+                    "Create or manage tasks.",
+                    RiskLevel.LOW,
+                    TaskManageInput,
+                    "Phase 10",
+                ),
+                (
+                    "reminder_manage",
+                    "Create or manage reminders.",
+                    RiskLevel.LOW,
+                    ReminderManageInput,
+                    "Phase 10",
+                ),
+                (
+                    "email_draft",
+                    "Draft or send email.",
+                    RiskLevel.SENSITIVE,
+                    EmailDraftManageInput,
+                    "Phase 10",
+                ),
+            ]
+        )
 
     if screenshot_service is None:
         future_contracts.append(

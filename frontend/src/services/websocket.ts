@@ -14,6 +14,7 @@ export class JarvisWebSocket {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private closedByCaller = false;
+  private reconnectAttempt = 0;
 
   constructor(
     private readonly onEvent: (event: WsEvent) => void,
@@ -28,6 +29,7 @@ export class JarvisWebSocket {
     this.ws = socket;
 
     socket.onopen = () => {
+      this.reconnectAttempt = 0;
       this.onStatusChange("connected");
     };
 
@@ -43,7 +45,9 @@ export class JarvisWebSocket {
     socket.onclose = () => {
       this.onStatusChange("disconnected");
       if (!this.closedByCaller) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 2000);
+        const delayMs = Math.min(5000, 600 * Math.pow(2, this.reconnectAttempt));
+        this.reconnectAttempt += 1;
+        this.reconnectTimer = window.setTimeout(() => this.connect(), delayMs);
       }
     };
 
@@ -60,6 +64,7 @@ export class JarvisWebSocket {
 
   disconnect(): void {
     this.closedByCaller = true;
+    this.reconnectAttempt = 0;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

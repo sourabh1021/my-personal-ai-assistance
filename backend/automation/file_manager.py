@@ -274,12 +274,22 @@ class FileManager:
         return True, f"Opening folder containing {path.name}."
 
     def delete_path(self, target_path: str, *, user_confirmed: bool = False) -> tuple[bool, str]:
-        """Safely refuse file deletion unless explicit confirmation is provided."""
+        """Safely refuse file deletion unless explicitly confirmed and path is non-critical."""
         if not user_confirmed:
             raise PermissionDeniedError(
                 f"Deleting '{target_path}' requires explicit user confirmation."
             )
         path = Path(target_path)
+        if is_sensitive_path(path):
+            raise PermissionDeniedError(
+                f"Blocked deletion of sensitive credential/environment path '{path.name}'."
+            )
+        resolved_low = str(path.resolve() if path.exists() else path).lower()
+        protected_markers = ("\\windows\\", "\\program files", "jarvis.db", ".sqlite")
+        if any(marker in resolved_low for marker in protected_markers):
+            raise PermissionDeniedError(
+                f"Blocked deletion of protected system or database path '{path.name}'."
+            )
         if not path.exists():
             return False, f"Path does not exist: {target_path}"
         if path.is_dir():

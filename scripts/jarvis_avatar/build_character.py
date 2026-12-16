@@ -1,7 +1,6 @@
-"""Orchestrate Stage B build: MPFB2 human, face projection, outfit, ARKit/viseme rig, .blend, .glb, and renders."""
+"""Orchestrate Stage B build: MPFB2 human, face, outfit, rig, .blend, .glb, and renders."""
 
 import json
-import math
 import os
 import sys
 
@@ -12,18 +11,23 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from face_texture import apply_jarvis_face_and_skin_texture
-from facial_rig import apply_jarvis_facial_rig
-from outfit_and_hair import build_jarvis_outfit_and_hair, mask_covered_body_faces
-from proportions import create_jarvis_base_human
+from face_texture import apply_jarvis_face_and_skin_texture  # noqa: E402
+from facial_rig import apply_jarvis_facial_rig  # noqa: E402
+from outfit_and_hair import build_jarvis_outfit_and_hair, mask_covered_body_faces  # noqa: E402
+from proportions import create_jarvis_base_human  # noqa: E402
 
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
-REF_CLOSE_PATH = os.path.join(REPO_ROOT, "frontend", "public", "models", "jarvis-reference", "close.png")
+REF_CLOSE_PATH = os.path.join(
+    REPO_ROOT, "frontend", "public", "models", "jarvis-reference", "close.png"
+)
 SKIN_BAKED_PATH = os.path.join(REPO_ROOT, "data", "jarvis_skin_baked.png")
 BLEND_OUT_PATH = os.path.join(REPO_ROOT, "data", "jarvis_human_stageB.blend")
 GLB_OUT_PATH = os.path.join(REPO_ROOT, "frontend", "public", "models", "jarvis_avatar.glb")
-RENDER_DIR = r"C:\Users\intel\.gemini\antigravity\brain\8a257ae6-ed9c-4d01-b635-284f777afe21\scratch\renders"
-VERIFY_JSON_PATH = r"C:\Users\intel\.gemini\antigravity\brain\8a257ae6-ed9c-4d01-b635-284f777afe21\scratch\stageB_verify.json"
+_SCRATCH_BASE = (
+    r"C:\Users\intel\.gemini\antigravity\brain\8a257ae6-ed9c-4d01-b635-284f777afe21\scratch"
+)
+RENDER_DIR = os.path.join(_SCRATCH_BASE, "renders")
+VERIFY_JSON_PATH = os.path.join(_SCRATCH_BASE, "stageB_verify.json")
 
 
 def _add_studio_lights() -> list[bpy.types.Object]:
@@ -56,7 +60,13 @@ def _add_studio_lights() -> list[bpy.types.Object]:
     return created
 
 
-def _render_view(cam_obj: bpy.types.Object, pos: tuple[float, float, float], target: tuple[float, float, float], out_file: str, lens: float = 50.0) -> None:
+def _render_view(
+    cam_obj: bpy.types.Object,
+    pos: tuple[float, float, float],
+    target: tuple[float, float, float],
+    out_file: str,
+    lens: float = 50.0,
+) -> None:
     cam_obj.data.lens = lens
     cam_obj.location = Vector(pos)
     direction = Vector(target) - cam_obj.location
@@ -65,7 +75,12 @@ def _render_view(cam_obj: bpy.types.Object, pos: tuple[float, float, float], tar
     bpy.ops.render.render(write_still=True)
 
 
-def _render_verification_views(basemesh: bpy.types.Object, teeth: bpy.types.Object, tongue: bpy.types.Object, eyes: bpy.types.Object) -> list[str]:
+def _render_verification_views(
+    basemesh: bpy.types.Object,
+    teeth: bpy.types.Object,
+    tongue: bpy.types.Object,
+    eyes: bpy.types.Object,
+) -> list[str]:
     os.makedirs(RENDER_DIR, exist_ok=True)
     lights = _add_studio_lights()
 
@@ -96,7 +111,7 @@ def _render_verification_views(basemesh: bpy.types.Object, teeth: bpy.types.Obje
         _render_view(cam_obj, pos, tgt, p, lens=lens)
         outputs.append(p)
 
-    # Temporarily activate jawOpen + viseme_aa to visually inspect teeth, tongue, and lips inside mouth
+    # Temporarily activate jawOpen + viseme_aa to inspect teeth, tongue, and lips inside mouth
     for obj in (basemesh, teeth, tongue):
         if obj.data.shape_keys:
             kb = obj.data.shape_keys.key_blocks
@@ -106,7 +121,13 @@ def _render_verification_views(basemesh: bpy.types.Object, teeth: bpy.types.Obje
                 kb["viseme_aa"].value = 0.45
 
     open_path = os.path.join(RENDER_DIR, "face_open.png")
-    _render_view(cam_obj, (0.0, -0.52, face_z - 0.02), (0.0, -0.06, face_z - 0.025), open_path, lens=65.0)
+    _render_view(
+        cam_obj,
+        (0.0, -0.52, face_z - 0.02),
+        (0.0, -0.06, face_z - 0.025),
+        open_path,
+        lens=65.0,
+    )
     outputs.append(open_path)
 
     # Cleanup temporary lights and camera, reset morphs
@@ -120,7 +141,12 @@ def _render_verification_views(basemesh: bpy.types.Object, teeth: bpy.types.Obje
     return outputs
 
 
-def _collect_verification(parts: dict, facial_stats: dict, masked_faces: int, renders: list[str]) -> dict:
+def _collect_verification(
+    parts: dict,
+    facial_stats: dict,
+    masked_faces: int,
+    renders: list[str],
+) -> dict:
     basemesh = parts["basemesh"]
     rig = parts["rig"]
     mesh_objs = [o for o in bpy.data.objects if o.type == "MESH"]
@@ -129,14 +155,32 @@ def _collect_verification(parts: dict, facial_stats: dict, masked_faces: int, re
 
     bones = [b.name for b in rig.data.bones]
     finger_bones = [b for b in bones if "finger" in b]
-    required_skeleton = ["pelvis.L", "pelvis.R", "spine01", "spine03", "neck01", "head", "jaw", "tongue01", "upperarm01.L", "upperarm01.R", "upperleg01.L", "upperleg01.R", "foot.L", "foot.R"]
+    required_skeleton = [
+        "pelvis.L",
+        "pelvis.R",
+        "spine01",
+        "spine03",
+        "neck01",
+        "head",
+        "jaw",
+        "tongue01",
+        "upperarm01.L",
+        "upperarm01.R",
+        "upperleg01.L",
+        "upperleg01.R",
+        "foot.L",
+        "foot.R",
+    ]
     missing_bones = [b for b in required_skeleton if b not in bones]
 
     return {
         "blend_path": BLEND_OUT_PATH,
         "glb_path": GLB_OUT_PATH,
         "glb_size_bytes": os.path.getsize(GLB_OUT_PATH) if os.path.exists(GLB_OUT_PATH) else 0,
-        "mesh_objects": {o.name: {"verts": len(o.data.vertices), "polys": len(o.data.polygons)} for o in mesh_objs},
+        "mesh_objects": {
+            o.name: {"verts": len(o.data.vertices), "polys": len(o.data.polygons)}
+            for o in mesh_objs
+        },
         "total_verts": total_verts,
         "total_polys": total_polys,
         "skeleton_bones": len(bones),
@@ -144,7 +188,11 @@ def _collect_verification(parts: dict, facial_stats: dict, masked_faces: int, re
         "missing_required_bones": missing_bones,
         "masked_hidden_body_faces": masked_faces,
         "facial_rig": facial_stats,
-        "basemesh_shapekeys_sample": [k.name for k in basemesh.data.shape_keys.key_blocks][:20] if basemesh.data.shape_keys else [],
+        "basemesh_shapekeys_sample": (
+            [k.name for k in basemesh.data.shape_keys.key_blocks][:20]
+            if basemesh.data.shape_keys
+            else []
+        ),
         "renders": renders,
     }
 

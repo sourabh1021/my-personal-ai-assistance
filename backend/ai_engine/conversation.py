@@ -12,7 +12,14 @@ from typing import Any
 from ai_engine.contextual_results import SessionResultStore
 from ai_engine.groq_client import AIServiceError, GroqClient
 from ai_engine.intent import IntentRecognizer, IntentResult, IntentType
-from ai_engine.planner import ActionPlan, ActionPlanner, PlanValidationError
+from ai_engine.language_manager import LanguageAnalysis, LanguageManager
+from ai_engine.planner import (
+    ActionPlan,
+    ActionPlanner,
+    CommandRepresentation,
+    PlanValidationError,
+    build_command_representation,
+)
 from ai_engine.prompts import SYSTEM_CONVERSATION_PROMPT
 from ai_engine.response_generator import ResponseGenerator
 from ai_engine.tool_registry import ToolRegistry
@@ -25,24 +32,28 @@ from security.permissions import RiskLevel
 
 logger = logging.getLogger("jarvis.ai.conversation")
 
-SENTENCE_BOUNDARY_RE = re.compile(r"(?<!\d)(?<=[.!?])\s+|\n+")
+SENTENCE_BOUNDARY_RE = re.compile(r"(?<!\d)(?<=[.!?।])\s+|\n+")
 VISUAL_FOLLOWUP_RE = re.compile(
     r"\b(what is this|what'?s this|next to|beside|in this|previous screenshot|"
     r"earlier screenshot|that diagram|that chart|earlier image|last image|"
-    r"just showed|uploaded earlier|were visible earlier|object|scene|diagram|chart)\b",
+    r"just showed|uploaded earlier|were visible earlier|object|scene|diagram|chart|"
+    r"is image|is photo|tasveer|pehle wali|pichhli)\b|तस्वीर|इमेज|स्क्रीनशॉट",
     re.IGNORECASE,
 )
 VISUAL_PIXEL_QA_RE = re.compile(
     r"\b(next to|beside|color|wear|wearing|left of|right of|on the|behind|"
-    r"inside|explain|describe|what is this|what'?s happening)\b",
+    r"inside|explain|describe|what is this|what'?s happening|kya hai|samjhao|batao)\b|"
+    r"क्या\s+है|बताओ|समझाओ",
     re.IGNORECASE,
 )
 VOICE_CONFIRM_RE = re.compile(
-    r"^(?:yes,?\s*)?(?:confirm|allow(?:\s+once)?|proceed|go ahead|approve|yes)$",
+    r"^(?:yes,?\s*)?(?:confirm|allow(?:\s+once)?|proceed|go ahead|approve|yes|"
+    r"haan|ha|theek hai|thik hai|kar do|chalo|aage badho|हाँ|हां|ठीक है|कर दो)$",
     re.IGNORECASE,
 )
 VOICE_CANCEL_RE = re.compile(
-    r"^(?:no,?\s*)?(?:cancel|deny|never ?mind|don'?t|do not)$",
+    r"^(?:no,?\s*)?(?:cancel|deny|never ?mind|don'?t|do not|"
+    r"nahi|nahin|mat karo|band karo|chhodo|नहीं|मत करो|रद्द करो)$",
     re.IGNORECASE,
 )
 
@@ -81,6 +92,14 @@ class TurnResult:
     error_code: str | None = None
     spoken_text: str = ""
     timings: dict[str, float] = field(default_factory=dict)
+    detected_language: str = "en"
+    response_language: str = "en"
+    is_code_switched: bool = False
+    command_representation: CommandRepresentation | None = None
+    action_status: str | None = None
+    executed_tool_name: str | None = None
+    target_extracted: str | None = None
+    error_category: str | None = None
 
 
 class ConversationEngine:
@@ -103,6 +122,7 @@ class ConversationEngine:
         image_understanding: Any = None,
         permissions: Any = None,
         session_results: SessionResultStore | None = None,
+        language_manager: LanguageManager | None = None,
         context_limit: int = 12,
     ) -> None:
         self._groq = groq_client
@@ -119,9 +139,15 @@ class ConversationEngine:
         self._image_understanding = image_understanding
         self._permissions = permissions
         self._session_results = session_results or SessionResultStore()
+        self._language = language_manager or LanguageManager()
         self._context_limit = context_limit
         self._turn_lock = asyncio.Lock()
         self._pending_confirmation: dict[str, Any] | None = None
+
+    @property
+    def language_manager(self) -> LanguageManager:
+        """Centralized multilingual detection and session language continuity manager."""
+        return self._language
 
     @property
     def session_results(self) -> SessionResultStore:
@@ -135,6 +161,13 @@ class ConversationEngine:
         conversation_id: str | None = None,
         input_mode: str = "text",
         user_confirmed: bool = False,
+        stt_detected_language: str | None = None,
+        stt_confidence: float | None = None,
+        stt_is_code_switched: bool = False,
+        stt_uncertain: bool = False,
+        stt_transcript_candidates: list[str] | None = None,
+        stt_audio_quality_ok: bool = True,
+        stt_reliability: str = "high",
         on_first_token: Callable[[], Awaitable[None] | None] | None = None,
         on_sentence: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> TurnResult:
@@ -145,6 +178,13 @@ class ConversationEngine:
                 conversation_id=conversation_id,
                 input_mode=input_mode,
                 user_confirmed=user_confirmed,
+                stt_detected_language=stt_detected_language,
+                stt_confidence=stt_confidence,
+                stt_is_code_switched=stt_is_code_switched,
+                stt_uncertain=stt_uncertain,
+                stt_transcript_candidates=stt_transcript_candidates,
+                stt_audio_quality_ok=stt_audio_quality_ok,
+                stt_reliability=stt_reliability,
                 on_first_token=on_first_token,
                 on_sentence=on_sentence,
             )
@@ -344,6 +384,13 @@ class ConversationEngine:
         conversation_id: str | None,
         input_mode: str,
         user_confirmed: bool,
+        stt_detected_language: str | None,
+        stt_confidence: float | None,
+        stt_is_code_switched: bool,
+        stt_uncertain: bool,
+        stt_transcript_candidates: list[str] | None,
+        stt_audio_quality_ok: bool,
+        stt_reliability: str,
         on_first_token: Callable[[], Awaitable[None] | None] | None,
         on_sentence: Callable[[str], Awaitable[None] | None] | None,
     ) -> TurnResult:
@@ -355,6 +402,26 @@ class ConversationEngine:
         else:
             conv = await self._conversations.get_or_create_active_conversation()
             conv_id = str(conv["id"])
+
+        t_lang0 = time.perf_counter()
+        lang_analysis: LanguageAnalysis = self._language.process_turn(
+            content,
+            conversation_id=conv_id,
+            stt_detected_language=stt_detected_language,
+            stt_confidence=stt_confidence,
+            stt_is_code_switched=stt_is_code_switched,
+        )
+        timings["language_ms"] = round((time.perf_counter() - t_lang0) * 1000.0, 2)
+        await self._bus.publish(
+            "language.updated",
+            {
+                "conversation_id": conv_id,
+                "detected_language": lang_analysis.detected_language,
+                "response_language": lang_analysis.response_language,
+                "is_code_switched": lang_analysis.is_code_switched,
+                "language_preference": self._language.preference,
+            },
+        )
 
         user_msg = await self._conversations.add_message(
             conversation_id=conv_id,
@@ -375,18 +442,25 @@ class ConversationEngine:
         visual_source_title: str = ""
         executed_tool_name: str | None = None
 
+        pending_confirm_match: dict[str, Any] | None = None
         if not user_confirmed and self._pending_confirmation is not None:
             pending = self._pending_confirmation
             trimmed_cmd = content.strip().rstrip(".!?")
-            if time.monotonic() <= float(pending["expires_at"]) and VOICE_CONFIRM_RE.match(
-                trimmed_cmd
-            ):
+            is_expired = time.monotonic() > float(pending["expires_at"])
+            same_conv = pending.get("conversation_id") == conv_id
+            if not is_expired and same_conv and VOICE_CONFIRM_RE.match(trimmed_cmd):
                 self._pending_confirmation = None
                 effective_content = str(pending["content"])
+                pending_confirm_match = pending
                 effective_confirmed = True
+            elif is_expired and same_conv and VOICE_CONFIRM_RE.match(trimmed_cmd):
+                self._pending_confirmation = None
+                cancel_reply = (
+                    "That confirmation request expired. Please ask again if you still want it run."
+                )
             elif VOICE_CANCEL_RE.match(trimmed_cmd):
                 self._pending_confirmation = None
-                cancel_reply = "Cancelled. No screen, camera, or sensitive visual action was run."
+                cancel_reply = "Cancelled. No screen, camera, or sensitive action was run."
             else:
                 self._pending_confirmation = None
 
@@ -396,7 +470,9 @@ class ConversationEngine:
                 plan = ActionPlan(mode="chat", intent=IntentType.CHAT, actions=[])
                 reply_text = cancel_reply
                 spoken_text = cancel_reply
-                action_status = "cancelled"
+                action_status = (
+                    "confirmation_expired" if "expired" in cancel_reply.lower() else "cancelled"
+                )
                 if on_sentence is not None:
                     await self._maybe_await(on_sentence(spoken_text))
                 assistant_msg = await self._conversations.add_message(
@@ -418,6 +494,10 @@ class ConversationEngine:
                     plan=plan,
                     spoken_text=spoken_text,
                     timings=timings,
+                    detected_language=lang_analysis.detected_language,
+                    response_language=lang_analysis.response_language,
+                    is_code_switched=lang_analysis.is_code_switched,
+                    action_status=action_status,
                 )
 
             t_int0 = time.perf_counter()
@@ -434,10 +514,74 @@ class ConversationEngine:
                 },
             )
 
+            t_plan0 = time.perf_counter()
             plan = self._planner.build_plan(intent_result)
+            timings["planner_ms"] = round((time.perf_counter() - t_plan0) * 1000.0, 2)
             await self._bus.publish("ai.plan", plan.model_dump())
 
-            if plan.mode == "action":
+            first_tool_spec = (
+                self._tools.get(plan.actions[0].tool_name)
+                if (plan.mode == "action" and plan.actions)
+                else None
+            )
+            confirmation_req = bool(
+                first_tool_spec is not None
+                and first_tool_spec.risk_level in {RiskLevel.SENSITIVE, RiskLevel.CRITICAL}
+            )
+            eff_reliability = stt_reliability
+            if stt_uncertain and eff_reliability == "high":
+                eff_reliability = "low" if stt_transcript_candidates else "medium"
+            command_repr = build_command_representation(
+                intent_result,
+                plan,
+                language=lang_analysis.response_language,
+                language_confidence=stt_confidence,
+                audio_quality_ok=stt_audio_quality_ok,
+                transcription_reliability=eff_reliability,
+                transcript_candidates=stt_transcript_candidates,
+                confirmation_required=confirmation_req,
+            )
+
+            if plan.mode == "action" and not command_repr.confidence_assessment.overall_actionable:
+                reason_code = (
+                    command_repr.confidence_assessment.uncertainty_reason or "uncertain_command"
+                )
+                if reason_code == "low_audio_quality":
+                    if lang_analysis.response_language == "hi":
+                        clarify = "ऑडियो साफ नहीं था। कृपया अपना कमांड दोबारा बोलें।"
+                    elif lang_analysis.response_language == "hinglish":
+                        clarify = "Audio clear nahi tha, please apna command dobara boliye."
+                    else:
+                        clarify = "The audio wasn't clear enough. Could you please repeat that?"
+                elif reason_code == "ambiguous_transcription" and stt_transcript_candidates:
+                    opts = " / ".join(f"'{c}'" for c in stt_transcript_candidates[:2])
+                    if lang_analysis.response_language == "hinglish":
+                        clarify = f"Mujhe command clear nahi hua ({opts}). Kya aap confirm karenge?"
+                    elif lang_analysis.response_language == "hi":
+                        clarify = f"कमांड स्पष्ट नहीं था ({opts})। कृपया दोबारा या स्पष्ट बोलें।"
+                    else:
+                        clarify = f"I caught conflicting transcripts ({opts}). Which did you mean?"
+                elif reason_code == "missing_target":
+                    clarify = "Please specify what you want me to open, search, or act on."
+                else:
+                    if lang_analysis.response_language == "hi":
+                        clarify = f"क्या आप पुष्टि करेंगे कि आप '{content}' करना चाहते हैं?"
+                    elif lang_analysis.response_language == "hinglish":
+                        clarify = (
+                            f"Confirm kar dijiye — kya aap '{content}' execute karna chahte hain?"
+                        )
+                    else:
+                        clarify = (
+                            f"I'm not fully sure I heard that right ('{content}'). "
+                            "Could you repeat or clarify?"
+                        )
+                reply_text = clarify
+                spoken_text = clarify
+                action_status = "clarification_needed"
+                error_code = reason_code
+                if on_sentence is not None and spoken_text:
+                    await self._maybe_await(on_sentence(spoken_text))
+            elif plan.mode == "action":
                 await self._state.transition(
                     AssistantState.EXECUTING_ACTION, reason=plan.actions[0].tool_name
                 )
@@ -490,6 +634,13 @@ class ConversationEngine:
 
                 executed_tool_name = target_tool_name
                 is_vision_tool = target_tool_name in VISION_OPERATION_LABELS
+                if pending_confirm_match is not None:
+                    exp_tool = str(pending_confirm_match.get("tool_name") or "")
+                    exp_args = pending_confirm_match.get("arguments")
+                    if target_tool_name != exp_tool or (
+                        isinstance(exp_args, dict) and tool_args != exp_args
+                    ):
+                        effective_confirmed = False
 
                 if contextual_resolution_msg is not None:
                     reply_text = contextual_resolution_msg
@@ -530,6 +681,7 @@ class ConversationEngine:
                             },
                         )
                     t_vis0 = time.perf_counter()
+                    t_tool0 = time.perf_counter()
                     try:
                         output = await self._tools.execute(
                             target_tool_name,
@@ -537,12 +689,15 @@ class ConversationEngine:
                             conversation_id=conv_id,
                             user_confirmed=effective_confirmed,
                         )
+                        timings["tool_ms"] = round((time.perf_counter() - t_tool0) * 1000.0, 2)
                         if is_vision_tool:
                             timings["vision_ms"] = round((time.perf_counter() - t_vis0) * 1000.0, 1)
+                        t_resp0 = time.perf_counter()
                         reply_text = self._responder.from_tool_output(target_tool_name, output)
                         spoken_text = self._responder.to_spoken_summary(
                             target_tool_name, output, reply_text
                         )
+                        timings["response_ms"] = round((time.perf_counter() - t_resp0) * 1000.0, 2)
                         if isinstance(output.data, dict):
                             shot_meta = output.data.get("screenshot")
                             doc_meta = output.data.get("document")
@@ -551,9 +706,7 @@ class ConversationEngine:
                                     shot_meta.get("window_title") or "Screenshot"
                                 )
                             elif isinstance(doc_meta, dict):
-                                visual_source_title = str(
-                                    doc_meta.get("filename") or "Document"
-                                )
+                                visual_source_title = str(doc_meta.get("filename") or "Document")
                             elif output.data.get("source_name"):
                                 visual_source_title = str(output.data.get("source_name"))
                         if not output.implemented:
@@ -572,8 +725,20 @@ class ConversationEngine:
                                 user_question=effective_content,
                                 conv_id=conv_id,
                             )
+                            if (
+                                target_tool_name == "daily_plan"
+                                and output.data.get("confirmation_required")
+                            ):
+                                self._pending_confirmation = {
+                                    "conversation_id": conv_id,
+                                    "content": "__apply_weekend_deferral__",
+                                    "tool_name": "schedule_apply",
+                                    "arguments": {"action": "defer_low_priority"},
+                                    "expires_at": time.monotonic() + 30.0,
+                                }
                         else:
                             action_status = "execution_failed"
+                            error_code = "execution_failed"
                     except PermissionDeniedError as exc:
                         fallback_handled = False
                         if (
@@ -641,8 +806,10 @@ class ConversationEngine:
                             )
                             if is_vision_tool:
                                 self._pending_confirmation = {
+                                    "conversation_id": conv_id,
                                     "content": effective_content,
                                     "tool_name": target_tool_name,
+                                    "arguments": dict(tool_args),
                                     "expires_at": time.monotonic() + 25.0,
                                 }
                                 spoken_text = self._responder.from_voice_permission_request(
@@ -657,6 +824,47 @@ class ConversationEngine:
                                     },
                                 )
                             else:
+                                # Category B/C actions support exact explicit confirmation
+                                if target_tool_name in {
+                                    "power_action",
+                                    "wifi_control",
+                                    "bluetooth_control",
+                                    "process_close",
+                                    "file_delete",
+                                    "system_control",
+                                    "task_delete",
+                                    "reminder_delete",
+                                    "note_delete",
+                                    "calendar_delete",
+                                    "schedule_apply",
+                                    "email_send",
+                                }:
+                                    act_desc = str(
+                                        tool_args.get("action")
+                                        or tool_args.get("target")
+                                        or tool_args.get("path")
+                                        or target_tool_name
+                                    )
+                                    self._pending_confirmation = {
+                                        "conversation_id": conv_id,
+                                        "content": effective_content,
+                                        "tool_name": target_tool_name,
+                                        "arguments": dict(tool_args),
+                                        "expires_at": time.monotonic() + 30.0,
+                                    }
+                                    reply_text = (
+                                        f"You asked me to run '{act_desc}' ({target_tool_name}). "
+                                        "Should I proceed?"
+                                    )
+                                    await self._bus.publish(
+                                        "system.permission_required",
+                                        {
+                                            "tool_name": target_tool_name,
+                                            "arguments": tool_args,
+                                            "command": effective_content,
+                                            "reason": str(exc),
+                                        },
+                                    )
                                 spoken_text = reply_text
                             action_status = "permission_denied"
                             error_code = "permission_denied"
@@ -684,9 +892,7 @@ class ConversationEngine:
                 if intent_result.parameters.get("contextual_action") == "search_last_artist":
                     media_stat = self._media.status() if self._media is not None else {}
                     last_vid = (
-                        media_stat.get("last_video")
-                        if isinstance(media_stat, dict)
-                        else None
+                        media_stat.get("last_video") if isinstance(media_stat, dict) else None
                     )
                     artist_q = ""
                     if isinstance(last_vid, dict):
@@ -752,7 +958,10 @@ class ConversationEngine:
                         relevant_memories = []
                     timings["context_ms"] = round((time.perf_counter() - t_ctx0) * 1000.0, 1)
 
-                    system_prompt = SYSTEM_CONVERSATION_PROMPT
+                    system_prompt = (
+                        f"{SYSTEM_CONVERSATION_PROMPT}\n\n"
+                        f"{LanguageManager.build_response_directive(lang_analysis)}"
+                    )
                     if self._media is not None:
                         ms = self._media.status()
                         lv = ms.get("last_video")
@@ -791,16 +1000,13 @@ class ConversationEngine:
                         elif vis_res.status == "resolved" and vis_res.item is not None:
                             item = vis_res.item
                             raw_bytes = self._visual_memory.get_source_image_bytes(item)
-                            vlm_allowed = (
-                                user_confirmed
-                                or (
-                                    self._permissions is not None
-                                    and self._permissions.evaluate(
-                                        "image_analyze",
-                                        RiskLevel.SENSITIVE,
-                                        user_confirmed=False,
-                                    ).allowed
-                                )
+                            vlm_allowed = user_confirmed or (
+                                self._permissions is not None
+                                and self._permissions.evaluate(
+                                    "image_analyze",
+                                    RiskLevel.SENSITIVE,
+                                    user_confirmed=False,
+                                ).allowed
                             )
                             if (
                                 raw_bytes is not None
@@ -854,9 +1060,7 @@ class ConversationEngine:
                                 llm_messages.append({"role": role, "content": msg["content"]})
 
                         t_ai_start = time.perf_counter()
-                        await self._state.transition(
-                            AssistantState.THINKING, reason="ai.thinking"
-                        )
+                        await self._state.transition(AssistantState.THINKING, reason="ai.thinking")
                         try:
                             if on_sentence is not None:
                                 reply_text, model_used = await self._stream_groq_with_sentences(
@@ -927,6 +1131,14 @@ class ConversationEngine:
                 error_code=error_code,
                 spoken_text=spoken_text or reply_text,
                 timings=timings,
+                detected_language=lang_analysis.detected_language,
+                response_language=lang_analysis.response_language,
+                is_code_switched=lang_analysis.is_code_switched,
+                command_representation=command_repr,
+                action_status=action_status,
+                executed_tool_name=executed_tool_name,
+                target_extracted=command_repr.target,
+                error_category=error_code,
             )
         except PlanValidationError as exc:
             logger.warning("Action plan rejected before execution: %s", exc)

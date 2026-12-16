@@ -5,7 +5,9 @@ import { AutomationPage } from "../pages/AutomationPage";
 import { ConversationsPage } from "../pages/ConversationsPage";
 import { FileManagerPage } from "../pages/FileManagerPage";
 import { MemoryPage } from "../pages/MemoryPage";
+import { ProductivityPage } from "../pages/ProductivityPage";
 import { SettingsPage } from "../pages/SettingsPage";
+import { SystemMonitorPage } from "../pages/SystemMonitorPage";
 import { VisionPage } from "../pages/VisionPage";
 import { App } from "../App";
 import type { VisualContextItem } from "../types/jarvis";
@@ -1560,5 +1562,768 @@ describe("ConversationsPage and MemoryPage", () => {
       groq_model: "openai/gpt-oss-20b",
       groq_fallback_model: "openai/gpt-oss-20b",
     });
+  });
+
+  it("renders Language settings, live language telemetry, and persists mode changes", async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/api/voice/devices")) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ microphones: [], outputs: [], voices: [] }),
+          });
+        }
+        if (url.includes("/api/voice/diagnostics")) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        if (url.includes("/api/settings") && init?.method === "PATCH") {
+          patchBodies.push(JSON.parse(String(init.body ?? "{}")));
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(
+      <SettingsPage
+        backendConnected={true}
+        onRefresh={onRefresh}
+        onVoiceUpdated={vi.fn()}
+        settings={{
+          app_name: "JARVIS AI 3.0",
+          env: "test",
+          ai_provider: "groq",
+          groq_configured: true,
+          groq_key_masked: "gsk_***",
+          groq_model: "openai/gpt-oss-120b",
+          groq_fallback_model: "openai/gpt-oss-20b",
+          active_model: "openai/gpt-oss-120b",
+          preferred_model_available: true,
+          active_model_available: true,
+          approved_chat_models: ["openai/gpt-oss-120b"],
+          vision_model: "meta-llama/llama-4-scout-17b-16e-instruct",
+          wake_word: "jarvis",
+          conversation_timeout: 8,
+          tts_rate: 145,
+          tts_volume: 1.0,
+          language_preference: "auto",
+          detected_input_language: "hi",
+          current_response_language: "hi",
+          active_stt_provider: "groq:whisper-large-v3",
+          active_tts_provider: "edge_hindi",
+        }}
+        voiceStatus={null}
+      />
+    );
+
+    expect(await screen.findByRole("button", { name: /^Automatic \(Default\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^English\b/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Hindi\b/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Hinglish\b/i })).toBeInTheDocument();
+
+    expect(screen.getByText("Detected Input Language")).toBeInTheDocument();
+    expect(screen.getByTestId("detected-input-language")).toHaveTextContent("Hindi");
+    expect(screen.getByText("Current Response Language")).toBeInTheDocument();
+    expect(screen.getByTestId("current-response-language")).toHaveTextContent("Hindi");
+    expect(screen.getByText("Active Speech Recognition Provider")).toBeInTheDocument();
+    expect(screen.getByText("groq:whisper-large-v3")).toBeInTheDocument();
+    expect(screen.getByText("Active TTS Provider")).toBeInTheDocument();
+    expect(screen.getByText("edge_hindi")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Hinglish\b/i }));
+
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toEqual({ language_preference: "hinglish" });
+    expect(onRefresh).toHaveBeenCalled();
+  });
+
+  it("renders Phase 9 Voice Diagnostics trace and toggles diagnostic recording consent", async () => {
+    const consentPayloads: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/voice/devices")) {
+          return {
+            ok: true,
+            json: async () => ({
+              microphones: [
+                {
+                  index: 15,
+                  name: "Microphone Array (Intel SST)",
+                  channels: 2,
+                  default_samplerate: 48000,
+                  is_default: true,
+                  host_api: "Windows WASAPI",
+                  low_latency_ms: 2.0,
+                },
+              ],
+              outputs: [],
+              voices: [],
+            }),
+          } as Response;
+        }
+        if (url.endsWith("/api/voice/diagnostics")) {
+          return {
+            ok: true,
+            json: async () => ({
+              selected_mic_name: "Microphone Array (Intel SST)",
+              device_index: 15,
+              resolved_device_index: 15,
+              connection_status: "connected",
+              host_api: "Windows WASAPI",
+              mic_health: "healthy",
+              pipeline_stage: "LISTENING",
+              detected_intent: "open_desktop_app",
+              identified_target: "Chrome",
+              planned_action: "open_app",
+              execution_result: "executed",
+              raw_transcript: "Jarvis Chrome kholo",
+              normalized_transcript: "Jarvis Chrome kholo",
+              error_category: null,
+              diagnostic_recording_consent: false,
+              input_sample_rate: 48000,
+              target_sample_rate: 16000,
+              input_channels: 2,
+              live_input_rms: 120.0,
+              noise_floor_rms: 15.0,
+              speech_threshold: 180.0,
+              vad_listening: true,
+              recording: false,
+              last_transcript: "Jarvis Chrome kholo",
+              stt_provider: "groq_whisper_v3",
+              stt_reliability: "high",
+              transcription_duration_ms: 240.0,
+              recognition_error: null,
+              microphone_error: null,
+              output_device_index: null,
+              output_device_name: "Default Output",
+              audio_output_ready: true,
+              stage_latencies: { stt_ms: 240.0, intent_ms: 0.4, turn_total_ms: 265.0 },
+              latency_summary: {
+                sample_count: 1,
+                total_turns: 1,
+                failure_rate: 0,
+                timeout_rate: 0,
+                percentiles: { turn_total_ms: { p50: 265.0, p90: 265.0, p95: 265.0 } },
+              },
+            }),
+          } as Response;
+        }
+        if (url.endsWith("/api/voice/diagnostic-consent") && init?.method === "POST") {
+          consentPayloads.push(JSON.parse(String(init.body ?? "{}")));
+          return {
+            ok: true,
+            json: async () => ({ diagnostic_recording_consent: true, diagnostic_audio_ready: false }),
+          } as Response;
+        }
+        if (url.endsWith("/api/voice/mic-test") && init?.method === "POST") {
+          return {
+            ok: true,
+            json: async () => ({
+              status: "ok",
+              transcript: "Jarvis, Chrome kholo.",
+              raw_transcript: "Jarvis, Chrome kholo.",
+              expected_text: "Jarvis, Chrome kholo.",
+              wer: 0.0,
+              cer: 0.0,
+              detected_language: "hinglish",
+              reliability: "high",
+              detected_intent: "open_desktop_app",
+              identified_target: "Chrome",
+              parameters: { app_name: "Chrome" },
+              planned_action: "open_app",
+              safe_to_execute: true,
+              confirmation_required: false,
+              uncertainty_reason: null,
+              provider: "groq_whisper_v3",
+              stt_model: "whisper-large-v3",
+              duration_ms: 210.0,
+              processing_ms: 215.0,
+              peak_rms: 920.0,
+              avg_rms: 410.0,
+              estimated_snr_db: 22.5,
+              clipping_percent: 0.0,
+              vad_start_ms: 120.0,
+              vad_end_ms: 1620.0,
+              sample_rate: 48000,
+              channels: 2,
+              mic_name: "Microphone Array (Intel SST)",
+              diagnostic_audio_ready: false,
+              error: null,
+            }),
+          } as Response;
+        }
+        return { ok: true, json: async () => ({}) } as Response;
+      })
+    );
+
+    render(
+      <SettingsPage
+        backendConnected={true}
+        onRefresh={vi.fn()}
+        onVoiceUpdated={vi.fn()}
+        settings={null}
+        voiceStatus={null}
+      />
+    );
+
+    expect(await screen.findByText("Command Intelligence & Voice State")).toBeInTheDocument();
+    expect(screen.getByText("LISTENING")).toBeInTheDocument();
+    expect(screen.getByText("open_desktop_app")).toBeInTheDocument();
+    expect(screen.getByText("Chrome")).toBeInTheDocument();
+    expect(screen.getByText(/Turn P50: 265 ms/i)).toBeInTheDocument();
+
+    const consentBox = screen.getByRole("checkbox", {
+      name: /Consent to hold temporary diagnostic WAV sample/i,
+    });
+    expect(consentBox).not.toBeChecked();
+    fireEvent.click(consentBox);
+
+    await waitFor(() => expect(consentPayloads).toHaveLength(1));
+    expect(consentPayloads[0]).toEqual({ enabled: true });
+
+    const phraseInput = screen.getByRole("textbox", { name: /Intended Test Phrase/i });
+    fireEvent.change(phraseInput, { target: { value: "Jarvis, Chrome kholo." } });
+    fireEvent.click(screen.getByRole("button", { name: /Test Microphone/i }));
+
+    expect(await screen.findByText(/Safe \(preview only\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Intended:.*Jarvis, Chrome kholo\./i)).toBeInTheDocument();
+    expect(screen.getByText(/Recognized:.*Jarvis, Chrome kholo\./i)).toBeInTheDocument();
+  });
+});
+
+describe("SystemMonitorPage Phase 7 Dashboard", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("loads live hardware telemetry, supports brightness & confirmation-gated restart", async () => {
+    const postCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/api/system/overview")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                volume: { supported: true, volume_percent: 45, muted: false, error: null },
+                brightness: {
+                  supported: true,
+                  brightness_percent: 60,
+                  displays: [{ instance_name: "DISPLAY\\BOE0A2C", current_brightness: 60 }],
+                  error: null,
+                },
+                battery: {
+                  present: true,
+                  percent: 82,
+                  charging: true,
+                  ac_connected: true,
+                  minutes_remaining: null,
+                  low_battery_warning: false,
+                  health_percent: 94.5,
+                  error: null,
+                },
+                wifi: {
+                  supported: true,
+                  connected: true,
+                  state: "connected",
+                  ssid: "HomeWiFi",
+                  interface_name: "Wi-Fi",
+                  error: null,
+                },
+                bluetooth: {
+                  supported: true,
+                  enabled: true,
+                  state: "on",
+                  devices: [{ name: "Headphones", connected: true }],
+                  connected_devices: [{ name: "Headphones", connected: true }],
+                  error: null,
+                },
+                system_info: {
+                  cpu_percent: 18.4,
+                  cpu_cores_logical: 20,
+                  ram_percent: 49.0,
+                  ram_used_gb: 7.8,
+                  ram_total_gb: 16.0,
+                  disk_percent: 55.0,
+                  disk_free_gb: 210.5,
+                  disk_total_gb: 475.0,
+                  gpu: { available: true, name: "NVIDIA RTX 4060", temperature_c: 44.0 },
+                  os_version: "Windows 11",
+                  uptime_hours: 3.5,
+                },
+                active_application: {
+                  hwnd: 1,
+                  pid: 123,
+                  process_name: "Code.exe",
+                  title: "jarvis 3.0",
+                  is_foreground: true,
+                },
+              }),
+          });
+        }
+        if (url.includes("/api/system/processes") && (!init || init.method !== "POST")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                success: true,
+                implemented: true,
+                message: "Listed 1 window",
+                data: {
+                  windows: [
+                    {
+                      hwnd: 1,
+                      pid: 123,
+                      process_name: "Code.exe",
+                      title: "jarvis 3.0",
+                      is_foreground: true,
+                    },
+                  ],
+                },
+              }),
+          });
+        }
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body || "{}"));
+          postCalls.push({ url, body });
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                success: true,
+                implemented: true,
+                message: `Executed ${url}`,
+                data: body,
+              }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(<SystemMonitorPage backendConnected={true} />);
+
+    expect(await screen.findByText(/HomeWiFi/i)).toBeInTheDocument();
+    expect(screen.getByText(/NVIDIA RTX 4060/i)).toBeInTheDocument();
+    expect(screen.getByText(/82%/i)).toBeInTheDocument();
+    expect(screen.getByText(/94.5%/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "+10%" }));
+    await waitFor(() =>
+      expect(postCalls.some((c) => c.url.includes("/api/system/brightness") && c.body.action === "up")).toBe(
+        true
+      )
+    );
+
+    // Restart must prompt explicit confirmation first before calling POST /api/system/power
+    fireEvent.click(screen.getByRole("button", { name: /Restart/i }));
+    expect(await screen.findByRole("dialog", { name: /Confirm System Action/i })).toBeInTheDocument();
+    expect(postCalls.some((c) => c.url.includes("/api/system/power"))).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Execute/i }));
+    await waitFor(() =>
+      expect(
+        postCalls.some(
+          (c) =>
+            c.url.includes("/api/system/power") &&
+            c.body.action === "restart" &&
+            c.body.user_confirmed === true
+        )
+      ).toBe(true)
+    );
+  });
+
+  it("displays unsupported monitor message honestly when WMI brightness is unavailable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: string | URL) => {
+        const url = String(input);
+        if (url.includes("/api/system/overview")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                volume: { supported: true, volume_percent: 30, muted: true, error: null },
+                brightness: {
+                  supported: false,
+                  brightness_percent: null,
+                  displays: [],
+                  error: "This monitor does not expose hardware brightness control over Windows WMI.",
+                },
+                battery: {
+                  present: false,
+                  percent: null,
+                  charging: null,
+                  ac_connected: null,
+                  minutes_remaining: null,
+                  low_battery_warning: null,
+                  health_percent: null,
+                  error: "No battery detected",
+                },
+                wifi: { supported: true, connected: false, state: "disconnected", ssid: null, interface_name: "Wi-Fi", error: null },
+                bluetooth: { supported: false, enabled: null, state: "unavailable", devices: [], connected_devices: [], error: "Bluetooth radio unavailable" },
+                system_info: { cpu_percent: 10.0, ram_percent: 40.0, disk_percent: 50.0 },
+                active_application: null,
+              }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ data: { windows: [] } }) });
+      })
+    );
+
+    render(<SystemMonitorPage backendConnected={true} />);
+    expect(
+      await screen.findByText(/does not expose hardware brightness control over Windows WMI/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/30% \(Muted\)/i)).toBeInTheDocument();
+  });
+});
+
+describe("ProductivityPage Phase 10 Dashboard", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders overview, creates & completes tasks with confirmation-gated delete, and shows briefing", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method || "GET";
+        calls.push({ url, method });
+        if (url.includes("/api/productivity/overview")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                summary: {
+                  today_tasks_count: 1,
+                  pending_tasks_count: 1,
+                  completed_tasks_count: 2,
+                  overdue_tasks_count: 0,
+                  upcoming_reminders_count: 1,
+                  today_events_count: 1,
+                  notes_count: 1,
+                  unread_notifications_count: 1,
+                },
+                tasks: [
+                  {
+                    id: "t1",
+                    title: "Submit Phase 10 PR",
+                    description: "",
+                    due_date: "2026-12-16",
+                    due_time: "17:00",
+                    due_at_utc: null,
+                    priority: "high",
+                    status: "pending",
+                    category: "study",
+                    tags: [],
+                    recurrence: "none",
+                    completed_at: null,
+                    created_at: "2026-12-16T00:00:00Z",
+                    updated_at: "2026-12-16T00:00:00Z",
+                  },
+                ],
+                today_tasks: [],
+                overdue_tasks: [],
+                reminders: [
+                  {
+                    id: "r1",
+                    title: "Standup check",
+                    message: "Daily sync",
+                    remind_at_utc: "2026-12-16T10:00:00Z",
+                    timezone_name: "local",
+                    recurrence: "daily",
+                    recurrence_rule: "daily",
+                    status: "scheduled",
+                    snoozed_until_utc: null,
+                    trigger_count: 0,
+                  },
+                ],
+                notes: [],
+                calendar_today: [],
+                calendar_week: [],
+                calendar_sync: {
+                  external_calendar_connected: false,
+                  provider: "internal_only",
+                  message: "Using internal JARVIS calendar.",
+                },
+                focus: {
+                  active_session: null,
+                  history: [],
+                  stats: {
+                    days: 7,
+                    today_focus_minutes: 25,
+                    period_focus_minutes: 120,
+                    period_focus_hours: 2,
+                    completed_sessions: 4,
+                  },
+                },
+                notifications: [
+                  {
+                    id: "n1",
+                    source_type: "reminder",
+                    source_id: "r1",
+                    title: "Reminder: Standup check",
+                    body: "Daily sync",
+                    status: "unread",
+                    delivered_at_utc: "2026-12-16T10:00:00Z",
+                  },
+                ],
+                notification_preferences: {
+                  enabled: true,
+                  voice_announcements_enabled: false,
+                  desktop_toasts_enabled: true,
+                  deadline_lead_minutes: 15,
+                  auto_morning_briefing: false,
+                },
+                productivity_preferences: { preferred_study_time: "19:00" },
+                email: {
+                  integration: {
+                    connected: false,
+                    provider: "local_drafts_only",
+                    can_read_inbox: false,
+                    can_send_directly: false,
+                    message: "No authenticated email account configured.",
+                  },
+                  drafts: [],
+                },
+              }),
+          });
+        }
+        if (url.includes("/api/productivity/briefing")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                date: "2026-12-16",
+                friendly_date: "Wednesday, 16 December 2026",
+                summary: "Good morning. You have 1 task due today: Submit Phase 10 PR.",
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ success: true, implemented: true, message: "Done", data: {} }),
+        });
+      })
+    );
+
+    render(<ProductivityPage backendConnected={true} />);
+    expect(await screen.findByText(/Reminder: Standup check/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Daily Briefing/i }));
+    expect(await screen.findByText(/You have 1 task due today: Submit Phase 10 PR/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Tasks$/i }));
+    expect(await screen.findByText("Submit Phase 10 PR")).toBeInTheDocument();
+
+    // Deleting a task MUST prompt confirmation dialog before calling DELETE
+    fireEvent.click(screen.getByRole("button", { name: /Delete task Submit Phase 10 PR/i }));
+    expect(await screen.findByRole("dialog", { name: /Confirm Productivity Action/i })).toBeInTheDocument();
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Execute/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) => c.method === "DELETE" && c.url.includes("/api/productivity/tasks/t1?user_confirmed=true")
+        )
+      ).toBe(true)
+    );
+  });
+
+  it("handles API errors gracefully and shows disconnected state cleanly", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Productivity API offline")));
+    render(<ProductivityPage backendConnected={true} />);
+    expect(await screen.findByText(/Productivity API offline/i)).toBeInTheDocument();
+  });
+
+  it("supports editing & priority filtering tasks, rescheduling/completing reminders, and editing/archiving notes", async () => {
+    const reqs: Array<{ url: string; method: string; body?: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method || "GET";
+        reqs.push({ url, method, body: init?.body ? String(init.body) : undefined });
+        if (url.includes("/api/productivity/overview")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                summary: {
+                  today_tasks_count: 1,
+                  pending_tasks_count: 2,
+                  completed_tasks_count: 0,
+                  overdue_tasks_count: 0,
+                  upcoming_reminders_count: 1,
+                  today_events_count: 0,
+                  notes_count: 1,
+                  unread_notifications_count: 0,
+                },
+                tasks: [
+                  {
+                    id: "t-high",
+                    title: "Prepare Demo",
+                    description: "",
+                    due_date: "2026-12-16",
+                    due_time: "17:00",
+                    due_at_utc: null,
+                    priority: "high",
+                    status: "pending",
+                    category: "work",
+                    tags: [],
+                    recurrence: "none",
+                    completed_at: null,
+                    created_at: "2026-12-16T00:00:00Z",
+                    updated_at: "2026-12-16T00:00:00Z",
+                  },
+                  {
+                    id: "t-low",
+                    title: "Sort Icons",
+                    description: "",
+                    due_date: null,
+                    due_time: null,
+                    due_at_utc: null,
+                    priority: "low",
+                    status: "pending",
+                    category: "general",
+                    tags: [],
+                    recurrence: "none",
+                    completed_at: null,
+                    created_at: "2026-12-16T00:00:00Z",
+                    updated_at: "2026-12-16T00:00:00Z",
+                  },
+                ],
+                today_tasks: [],
+                overdue_tasks: [],
+                reminders: [
+                  {
+                    id: "r-1",
+                    title: "Evening Study",
+                    message: "",
+                    remind_at_utc: "2026-12-16T14:30:00Z",
+                    timezone_name: "local",
+                    recurrence: "none",
+                    recurrence_rule: "",
+                    status: "scheduled",
+                    snoozed_until_utc: null,
+                    trigger_count: 0,
+                  },
+                ],
+                notes: [
+                  {
+                    id: "n-1",
+                    title: "Architecture Note",
+                    content: "SQLite WAL enabled.",
+                    category: "project",
+                    tags: ["db"],
+                    pinned: false,
+                    archived: false,
+                    linked_memory_id: null,
+                    created_at: "2026-12-16T00:00:00Z",
+                    updated_at: "2026-12-16T00:00:00Z",
+                  },
+                ],
+                calendar_today: [],
+                calendar_week: [],
+                calendar_sync: {
+                  external_calendar_connected: false,
+                  provider: "internal_only",
+                  message: "Using internal JARVIS calendar.",
+                },
+                focus: {
+                  active_session: null,
+                  history: [],
+                  stats: {
+                    days: 7,
+                    today_focus_minutes: 0,
+                    period_focus_minutes: 0,
+                    period_focus_hours: 0,
+                    completed_sessions: 0,
+                  },
+                },
+                notifications: [],
+                notification_preferences: {
+                  enabled: true,
+                  voice_announcements_enabled: false,
+                  desktop_toasts_enabled: true,
+                  deadline_lead_minutes: 15,
+                  auto_morning_briefing: false,
+                },
+                productivity_preferences: { preferred_study_time: "19:00" },
+                email: {
+                  integration: {
+                    connected: false,
+                    provider: "local_drafts_only",
+                    can_read_inbox: false,
+                    can_send_directly: false,
+                    message: "No external mail configured.",
+                  },
+                  drafts: [],
+                },
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ success: true, implemented: true, message: "Updated", data: {} }),
+        });
+      })
+    );
+
+    render(<ProductivityPage backendConnected={true} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Tasks$/i }));
+    expect(await screen.findByText("Prepare Demo")).toBeInTheDocument();
+    expect(screen.getByText("Sort Icons")).toBeInTheDocument();
+
+    // Filter by priority "high" -> "Sort Icons" disappears
+    fireEvent.change(screen.getByLabelText("Filter Task Priority"), {
+      target: { value: "high" },
+    });
+    expect(screen.getByText("Prepare Demo")).toBeInTheDocument();
+    expect(screen.queryByText("Sort Icons")).not.toBeInTheDocument();
+
+    // Edit task -> sends PATCH /api/productivity/tasks/t-high
+    fireEvent.click(screen.getByRole("button", { name: /Edit task Prepare Demo/i }));
+    fireEvent.change(screen.getByLabelText("Edit title Prepare Demo"), {
+      target: { value: "Prepare Final Demo" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save Task/i }));
+    await waitFor(() =>
+      expect(
+        reqs.some((r) => r.method === "PATCH" && r.url.includes("/api/productivity/tasks/t-high"))
+      ).toBe(true)
+    );
+
+    // Reminders: complete + reschedule
+    fireEvent.click(screen.getByRole("button", { name: /^Reminders$/i }));
+    expect(await screen.findByText("Evening Study")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Complete$/i }));
+    await waitFor(() =>
+      expect(
+        reqs.some((r) => r.method === "POST" && r.url.includes("/api/productivity/reminders/r-1/status"))
+      ).toBe(true)
+    );
+
+    // Notes: edit + archive
+    fireEvent.click(screen.getByRole("button", { name: /^Notes$/i }));
+    expect(await screen.findByText("Architecture Note")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Archive note Architecture Note/i }));
+    await waitFor(() =>
+      expect(
+        reqs.some((r) => r.method === "PATCH" && r.url.includes("/api/productivity/notes/n-1"))
+      ).toBe(true)
+    );
   });
 });

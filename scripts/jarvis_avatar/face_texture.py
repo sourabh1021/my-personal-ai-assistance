@@ -304,7 +304,6 @@ def apply_jarvis_face_and_skin_texture(
     bpy.context.scene.render.bake.margin = 12
 
     # Assign temporary bake material cleanly across basemesh slots
-    slot_backups = list(basemesh.data.materials)
     basemesh.data.materials.clear()
     basemesh.data.materials.append(bake_mat)
 

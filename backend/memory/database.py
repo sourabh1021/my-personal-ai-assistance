@@ -167,6 +167,210 @@ MIGRATIONS: tuple[Migration, ...] = (
             ON visual_context_items(source_ref_id);
         """,
     ),
+    Migration(
+        version=4,
+        name="phase10_productivity_tables",
+        sql="""
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            due_date TEXT,
+            due_time TEXT,
+            due_at_utc TEXT,
+            priority TEXT NOT NULL DEFAULT 'medium' CHECK (
+                priority IN ('low', 'medium', 'high', 'urgent')
+            ),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (
+                status IN ('pending', 'in_progress', 'completed', 'cancelled')
+            ),
+            category TEXT NOT NULL DEFAULT 'general',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            recurrence TEXT NOT NULL DEFAULT 'none' CHECK (
+                recurrence IN ('none', 'daily', 'weekly', 'monthly', 'custom')
+            ),
+            recurrence_rule TEXT NOT NULL DEFAULT '',
+            reminder_at_utc TEXT,
+            completed_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_status_due
+            ON tasks(status, due_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_tasks_priority
+            ON tasks(priority);
+        CREATE INDEX IF NOT EXISTS idx_tasks_due_date
+            ON tasks(due_date);
+
+        CREATE TABLE IF NOT EXISTS calendar_events (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            start_at_utc TEXT NOT NULL,
+            end_at_utc TEXT NOT NULL,
+            timezone_name TEXT NOT NULL DEFAULT 'local',
+            location TEXT NOT NULL DEFAULT '',
+            recurrence TEXT NOT NULL DEFAULT 'none' CHECK (
+                recurrence IN ('none', 'daily', 'weekly', 'monthly', 'custom')
+            ),
+            recurrence_rule TEXT NOT NULL DEFAULT '',
+            reminder_minutes_before INTEGER,
+            status TEXT NOT NULL DEFAULT 'scheduled' CHECK (
+                status IN ('scheduled', 'cancelled', 'completed')
+            ),
+            external_source TEXT NOT NULL DEFAULT 'internal',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_calendar_start
+            ON calendar_events(start_at_utc, status);
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL DEFAULT '',
+            task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+            event_id TEXT REFERENCES calendar_events(id) ON DELETE SET NULL,
+            remind_at_utc TEXT NOT NULL,
+            timezone_name TEXT NOT NULL DEFAULT 'local',
+            recurrence TEXT NOT NULL DEFAULT 'none' CHECK (
+                recurrence IN ('none', 'daily', 'weekly', 'monthly', 'custom')
+            ),
+            recurrence_rule TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'scheduled' CHECK (
+                status IN (
+                    'scheduled', 'snoozed', 'triggered', 'dismissed', 'completed', 'cancelled'
+                )
+            ),
+            snoozed_until_utc TEXT,
+            last_triggered_at TEXT,
+            trigger_count INTEGER NOT NULL DEFAULT 0,
+            dedupe_key TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reminders_due_status
+            ON reminders(status, remind_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_reminders_dedupe
+            ON reminders(dedupe_key);
+
+        CREATE TABLE IF NOT EXISTS notes (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'general',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+            archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+            linked_memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_notes_pinned_archived
+            ON notes(pinned DESC, archived ASC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_notes_category
+            ON notes(category);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+            title,
+            content,
+            category,
+            tags_json,
+            content='notes',
+            content_rowid='rowid'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+            INSERT INTO notes_fts(rowid, title, content, category, tags_json)
+            VALUES (new.rowid, new.title, new.content, new.category, new.tags_json);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
+            INSERT INTO notes_fts(notes_fts, rowid, title, content, category, tags_json)
+            VALUES ('delete', old.rowid, old.title, old.content, old.category, old.tags_json);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
+            INSERT INTO notes_fts(notes_fts, rowid, title, content, category, tags_json)
+            VALUES ('delete', old.rowid, old.title, old.content, old.category, old.tags_json);
+            INSERT INTO notes_fts(rowid, title, content, category, tags_json)
+            VALUES (new.rowid, new.title, new.content, new.category, new.tags_json);
+        END;
+
+        CREATE TABLE IF NOT EXISTS focus_sessions (
+            id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL DEFAULT 'Focus Session',
+            task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+            mode TEXT NOT NULL DEFAULT 'pomodoro' CHECK (
+                mode IN ('pomodoro', 'study', 'break', 'custom')
+            ),
+            planned_minutes INTEGER NOT NULL DEFAULT 25,
+            elapsed_seconds INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'running' CHECK (
+                status IN ('running', 'paused', 'completed', 'cancelled')
+            ),
+            notes TEXT NOT NULL DEFAULT '',
+            started_at_utc TEXT NOT NULL,
+            last_resumed_at_utc TEXT,
+            ended_at_utc TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_focus_status_started
+            ON focus_sessions(status, started_at_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS productivity_preferences (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'productivity',
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS notification_records (
+            id TEXT PRIMARY KEY,
+            source_type TEXT NOT NULL CHECK (
+                source_type IN (
+                    'reminder',
+                    'task_deadline',
+                    'calendar_event',
+                    'focus_session',
+                    'daily_briefing',
+                    'system'
+                )
+            ),
+            source_id TEXT NOT NULL DEFAULT '',
+            dedupe_key TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'unread' CHECK (
+                status IN ('unread', 'acknowledged', 'snoozed', 'dismissed')
+            ),
+            spoken INTEGER NOT NULL DEFAULT 0 CHECK (spoken IN (0, 1)),
+            delivered_at_utc TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_notifications_delivered
+            ON notification_records(delivered_at_utc DESC, status);
+
+        CREATE TABLE IF NOT EXISTS email_drafts (
+            id TEXT PRIMARY KEY,
+            recipient TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'draft' CHECK (
+                status IN ('draft', 'approval_required', 'ready_external', 'cancelled')
+            ),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """,
+    ),
 )
 
 
@@ -187,7 +391,12 @@ class Database:
         if self._engine is None or self._session_factory is None:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             url = f"sqlite+aiosqlite:///{self._db_path.as_posix()}"
-            self._engine = create_async_engine(url, echo=False, future=True)
+            self._engine = create_async_engine(
+                url,
+                echo=False,
+                future=True,
+                connect_args={"timeout": 10.0},
+            )
 
             @event.listens_for(self._engine.sync_engine, "connect")
             def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
@@ -195,6 +404,7 @@ class Database:
                 cursor.execute("PRAGMA journal_mode=WAL;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.execute("PRAGMA foreign_keys=ON;")
+                cursor.execute("PRAGMA busy_timeout=5000;")
                 cursor.close()
 
             self._session_factory = async_sessionmaker(
@@ -217,12 +427,13 @@ class Database:
     async def connection(self) -> AsyncIterator[aiosqlite.Connection]:
         """Yield a raw configured aiosqlite connection (used for pragmas & FTS5)."""
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(self._db_path)
+        conn = await aiosqlite.connect(self._db_path, timeout=10.0)
         conn.row_factory = aiosqlite.Row
         try:
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
             yield conn
         finally:
             await conn.close()

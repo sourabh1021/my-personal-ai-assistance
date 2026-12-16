@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Any
 
 # Save clean pipe for JSON IPC so third-party print() logs go safely to stderr
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 IPC_STDOUT = sys.stdout
+if hasattr(IPC_STDOUT, "reconfigure"):
+    IPC_STDOUT.reconfigure(encoding="utf-8", errors="replace")
 sys.stdout = sys.stderr
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -131,7 +135,11 @@ def main() -> int:
         if vocos_snaps_dir.exists() and any(vocos_snaps_dir.iterdir()):
             snap = next(vocos_snaps_dir.iterdir())
             vocoder = Vocos.from_hparams(str(snap / "config.yaml"))
-            voc_sd = torch.load(str(snap / "pytorch_model.bin"), map_location="cpu", weights_only=True)
+            voc_sd = torch.load(
+                str(snap / "pytorch_model.bin"),
+                map_location="cpu",
+                weights_only=True,
+            )
             vocoder.load_state_dict(voc_sd)
             del voc_sd
         else:
@@ -178,7 +186,12 @@ def main() -> int:
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"F5-TTS checkpoint missing: {ckpt_path}")
             sd_raw = load_file(str(ckpt_path), device="cpu")
-            ignored = {"initted", "step", "mel_spec.mel_stft.mel_scale.fb", "mel_spec.mel_stft.spectrogram.window"}
+            ignored = {
+                "initted",
+                "step",
+                "mel_spec.mel_stft.mel_scale.fb",
+                "mel_spec.mel_stft.spectrogram.window",
+            }
             ema_sd = {
                 k.replace("ema_model.", ""): v.to(model_dtype)
                 for k, v in sd_raw.items()
@@ -215,10 +228,13 @@ def main() -> int:
         def _synthesize_and_align(
             gen_text: str, *, speed: float
         ) -> tuple[Any, list[dict[str, Any]] | None, float, float]:
+            gen_text = gen_text.encode("utf-8", errors="ignore").decode("utf-8")
             local_speed = max(0.48, speed * 0.72) if len(gen_text.encode("utf-8")) < 8 else speed
             final_text_list = convert_char_to_pinyin([ref_text_proc + gen_text])
             gen_text_len = max(1, len(gen_text.encode("utf-8")))
-            duration = ref_audio_len + int(ref_audio_len / ref_text_len * gen_text_len / local_speed)
+            duration = ref_audio_len + int(
+                ref_audio_len / ref_text_len * gen_text_len / local_speed
+            )
 
             if device == "cuda":
                 torch.cuda.synchronize()
@@ -288,7 +304,12 @@ def main() -> int:
             t_fa1 = time.perf_counter()
 
             wave_np = wave_t.squeeze().detach().cpu().numpy()
-            return wave_np, align_spans, round(t_inf1 - t_inf0, 3), round((t_fa1 - t_fa0) * 1000.0, 1)
+            return (
+                wave_np,
+                align_spans,
+                round(t_inf1 - t_inf0, 3),
+                round((t_fa1 - t_fa0) * 1000.0, 1),
+            )
 
         # Warm CUDA SDPA/Conv kernels BEFORE announcing ready
         _warm_spd = float(inf_cfg.get("speed", 0.66))
@@ -351,7 +372,15 @@ def main() -> int:
 
         text = str(req.get("text", "")).strip()
         if not text:
-            _emit({"type": "audio", "id": req_id, "pcm_b64": "", "sample_rate": 16000, "vram_mb": vram_mb})
+            _emit(
+                {
+                    "type": "audio",
+                    "id": req_id,
+                    "pcm_b64": "",
+                    "sample_rate": 16000,
+                    "vram_mb": vram_mb,
+                }
+            )
             continue
 
         speed = float(req.get("speed", inf_cfg.get("speed", 0.66)))

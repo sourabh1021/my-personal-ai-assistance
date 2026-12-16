@@ -15,11 +15,11 @@ CACHE_DIR = VOICE_LAB / "models_cache"
 
 os.environ["HF_HOME"] = str(CACHE_DIR)
 
-import numpy as np
-import soundfile as sf
-import torch
-import torchaudio
-from f5_tts.api import F5TTS
+import numpy as np  # noqa: E402
+import soundfile as sf  # noqa: E402
+import torch  # noqa: E402
+import torchaudio  # noqa: E402
+from f5_tts.api import F5TTS  # noqa: E402
 
 
 def _soundfile_torchaudio_load(uri, *args, **kwargs):
@@ -33,23 +33,31 @@ torchaudio.load = _soundfile_torchaudio_load
 TEST_PROMPTS: list[tuple[str, str]] = [
     (
         "01_startup_greeting",
-        "Hello! My name is Jarvis. I am your personal AI assistant, and all essential systems are online. How can I assist you today?",
+        "Hello! My name is Jarvis. I am your personal AI assistant, "
+        "and all essential systems are online. How can I assist you today?",
     ),
     (
         "02_conversational",
-        "Artificial intelligence works by finding useful patterns in data so software can reason cleanly and help you make faster decisions.",
+        "Artificial intelligence works by finding useful patterns in data "
+        "so software can reason cleanly and help you make faster decisions.",
     ),
     (
         "03_long_explanation",
-        "Neural networks process information through layers of connected weights that gradually adjust during training. At first their outputs are mostly random, yet as they compare predictions against real examples over thousands of iterations, each layer learns to capture meaningful features ranging from simple edges in images to deep contextual relationships across long paragraphs of text.",
+        "Neural networks process information through layers of connected weights that "
+        "gradually adjust during training. At first their outputs are mostly random, "
+        "yet as they compare predictions against real examples over thousands of iterations, "
+        "each layer learns to capture meaningful features ranging from simple edges in images "
+        "to deep contextual relationships across long paragraphs of text.",
     ),
     (
         "04_question",
-        "Would you like me to open your development workspace and search for the latest project files?",
+        "Would you like me to open your development workspace and search "
+        "for the latest project files?",
     ),
     (
         "05_warning",
-        "Warning. CPU temperature is elevated above normal levels. Please verify that your cooling fan airflow is unobstructed.",
+        "Warning. CPU temperature is elevated above normal levels. "
+        "Please verify that your cooling fan airflow is unobstructed.",
     ),
     (
         "06_confirmation",
@@ -57,7 +65,8 @@ TEST_PROMPTS: list[tuple[str, str]] = [
     ),
     (
         "07_pauses_transitions",
-        "Understood. Let us check that carefully. First, I will verify the database connection. Second, I will confirm the audio pipeline is ready.",
+        "Understood. Let us check that carefully. First, I will verify the database "
+        "connection. Second, I will confirm the audio pipeline is ready.",
     ),
 ]
 
@@ -91,7 +100,10 @@ def main() -> None:
     )
     load_s = time.perf_counter() - t0
     load_vram_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
-    print(f"MODEL_LOADED: model=F5TTS_v1_Base device={tts.device} load_s={load_s:.2f} load_vram_mb={load_vram_mb:.1f}")
+    print(
+        f"MODEL_LOADED: model=F5TTS_v1_Base device={tts.device} "
+        f"load_s={load_s:.2f} load_vram_mb={load_vram_mb:.1f}"
+    )
 
     excerpts = sorted(REF_DIR.glob("excerpt_*.wav"))
     benchmark_results: dict[str, object] = {
